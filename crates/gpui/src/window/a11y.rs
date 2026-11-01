@@ -119,6 +119,21 @@ pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
 pub(crate) type A11yActionListener =
     Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static>;
 
+/// What [`crate::Window::perform_a11y_action`] did with a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum A11yActionOutcome {
+    /// An element's own listener for the action ran.
+    Listener,
+    /// `Click` had no listener, so a left click was dispatched at the node's center.
+    ClickFallback,
+    /// `Focus` focused the node's focus handle.
+    Focused,
+    /// The node is in the tree, but nothing handles this action on it.
+    Unsupported,
+    /// No node with this id was drawn in the last frame.
+    UnknownNode,
+}
+
 /// Per-window accessibility state.
 ///
 /// Manages the AccessKit tree that is built each frame and the mappings
@@ -145,6 +160,11 @@ pub(crate) struct A11y {
     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
+    /// Whether the app asked for the tree to be built without assistive technology
+    /// ([`crate::Window::set_a11y_capture`]), for inspecting the window. Such frames
+    /// are captured for [`crate::Window::debug_a11y_tree_json`] but only sent to the
+    /// platform when [`Self::active_flag`] is set too.
+    capture_forced: bool,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
@@ -173,6 +193,7 @@ impl A11y {
             force_disabled,
             active_flag,
             active_this_frame: false,
+            capture_forced: false,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
@@ -210,7 +231,23 @@ impl A11y {
     /// See the docs for [`Self::active_flag`] and [`Self::active_this_frame`]
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
-        self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+        self.active_this_frame = self.is_enabled() && (self.capture_forced || self.platform_active());
+    }
+
+    /// Whether assistive technology asked for the tree (as opposed to a forced capture).
+    pub(crate) fn platform_active(&self) -> bool {
+        self.is_enabled() && self.active_flag.load(Ordering::SeqCst)
+    }
+
+    /// Turns forced capture on or off; returns whether it changed.
+    pub(crate) fn set_capture_forced(&mut self, on: bool) -> bool {
+        let changed = self.capture_forced != on;
+        self.capture_forced = on;
+        changed
+    }
+
+    pub(crate) fn capture_forced(&self) -> bool {
+        self.capture_forced
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -288,6 +325,7 @@ impl A11y {
         let update = self.nodes.finalize();
         self.debug.capture(
             &update,
+            &self.node_bounds,
             self.nodes.focus,
             self.nodes.active_descendant,
             self.window_title.as_ref(),
