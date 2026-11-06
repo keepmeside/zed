@@ -8,7 +8,7 @@
 use accesskit::{Action, NodeId, TreeUpdate};
 use collections::FxHashMap;
 
-use crate::{Pixels, SharedString, Size};
+use crate::{Bounds, Pixels, SharedString, Size};
 
 #[derive(Default)]
 pub(crate) struct FrameDebugInfo {
@@ -56,6 +56,8 @@ pub(crate) struct NodeCreator {
 #[derive(Default)]
 pub(crate) struct A11yDebug {
     pub(crate) last_tree_update: Option<TreeUpdate>,
+    /// Each node's window bounds in the captured frame, reported as `bounds`.
+    last_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     last_gpui_focus: Option<NodeId>,
     last_active_descendant: Option<NodeId>,
     /// Monotonic counter incremented on each captured frame, so a re-dump makes
@@ -71,12 +73,14 @@ impl A11yDebug {
     pub(crate) fn capture(
         &mut self,
         update: &TreeUpdate,
+        bounds: &FxHashMap<NodeId, Bounds<Pixels>>,
         gpui_focus: Option<NodeId>,
         active_descendant: Option<NodeId>,
         window_title: Option<&SharedString>,
         frame: FrameDebugInfo,
     ) {
         self.last_tree_update = Some(update.clone());
+        self.last_bounds = bounds.clone();
         self.last_gpui_focus = gpui_focus;
         self.last_active_descendant = active_descendant;
         self.frame_number += 1;
@@ -127,7 +131,13 @@ impl A11yDebug {
                 .unwrap_or_default();
             #[cfg(not(debug_assertions))]
             let provenance = NodeProvenance::default();
-            let value = node_to_json(*id, node, &ephemeral, &provenance);
+            let value = node_to_json(
+                *id,
+                node,
+                self.last_bounds.get(id),
+                &ephemeral,
+                &provenance,
+            );
             nodes.insert(key, value);
         }
 
@@ -174,6 +184,7 @@ struct NodeProvenance<'a> {
 fn node_to_json(
     id: NodeId,
     node: &accesskit::Node,
+    bounds: Option<&Bounds<Pixels>>,
     ephemeral: &FxHashMap<NodeId, String>,
     provenance: &NodeProvenance,
 ) -> serde_json::Value {
@@ -181,6 +192,20 @@ fn node_to_json(
 
     let mut map = serde_json::Map::new();
     map.insert("accesskit_id".into(), json!(id.0.to_string()));
+    if let Some(bounds) = bounds {
+        map.insert(
+            "bounds".into(),
+            json!({
+                "x": bounds.origin.x.0,
+                "y": bounds.origin.y.0,
+                "width": bounds.size.width.0,
+                "height": bounds.size.height.0,
+            }),
+        );
+    }
+    if let Some(author_id) = node.author_id() {
+        map.insert("author_id".into(), json!(author_id));
+    }
 
     let children: Vec<String> = node
         .children()

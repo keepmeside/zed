@@ -70,7 +70,7 @@ pub(crate) mod a11y;
 mod native_occlusions;
 mod prompts;
 
-pub use a11y::A11ySubtreeBuilder;
+pub use a11y::{A11yActionOutcome, A11ySubtreeBuilder};
 pub use native_occlusions::{native_occlusion_row_gap, nudge_out_of_native_occlusions};
 
 use self::a11y::A11y;
@@ -4329,7 +4329,10 @@ impl Window {
         self.a11y.sync_active_flag();
         let a11y_active_end_of_frame = self.a11y.is_active();
 
-        let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
+        // A frame built only for a forced capture is kept for `debug_a11y_tree_json`, not sent.
+        let should_send_a11y_update = a11y_active_start_of_frame
+            && a11y_active_end_of_frame
+            && self.a11y.platform_active();
 
         if a11y_active_start_of_frame {
             // Harvest frame metadata for the debug dump while the live window
@@ -7831,6 +7834,86 @@ impl Window {
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
+    }
+
+    /// Builds this window's accessibility tree on every frame while `on`, even with no
+    /// assistive technology connected, so [`Self::debug_a11y_tree_json`] describes the
+    /// window (for inspecting or driving it). The tree still reaches the platform only
+    /// when assistive technology asks for it.
+    pub fn set_a11y_capture(&mut self, on: bool) {
+        if self.a11y.set_capture_forced(on) {
+            self.refresh();
+        }
+    }
+
+    /// Whether [`Self::set_a11y_capture`] is on.
+    pub fn a11y_capture_active(&self) -> bool {
+        self.a11y.capture_forced()
+    }
+
+    /// Performs `action` on `node` of the last drawn frame the way a screen reader's
+    /// request would, and reports what handled it.
+    pub fn perform_a11y_action(
+        &mut self,
+        node: accesskit::NodeId,
+        action: accesskit::Action,
+        cx: &mut App,
+    ) -> A11yActionOutcome {
+        if let Some(mut listeners) = self.a11y.action_listeners.remove(&node) {
+            let mut matched = false;
+            for (listener_action, listener) in &mut listeners {
+                if *listener_action == action {
+                    listener(None, self, cx);
+                    matched = true;
+                }
+            }
+            self.a11y.action_listeners.insert(node, listeners);
+            if matched {
+                return A11yActionOutcome::Listener;
+            }
+        }
+        let bounds = self.a11y.node_bounds.get(&node).copied();
+        let focus_id = self.a11y.focus_ids.get(&node).copied();
+        let known = bounds.is_some()
+            || focus_id.is_some()
+            || self.a11y.action_listeners.contains_key(&node);
+        match action {
+            accesskit::Action::Click if bounds.is_some() => {
+                let center = bounds.map(|bounds| bounds.center()).unwrap_or_default();
+                self.dispatch_event(
+                    PlatformInput::MouseDown(crate::MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: center,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                self.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: center,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+                A11yActionOutcome::ClickFallback
+            }
+            accesskit::Action::Focus => {
+                match focus_id.and_then(|id| FocusHandle::for_id(id, &cx.focus_handles)) {
+                    Some(handle) => {
+                        self.focus(&handle, cx);
+                        A11yActionOutcome::Focused
+                    }
+                    None if known => A11yActionOutcome::Unsupported,
+                    None => A11yActionOutcome::UnknownNode,
+                }
+            }
+            _ if known => A11yActionOutcome::Unsupported,
+            _ => A11yActionOutcome::UnknownNode,
+        }
     }
 
     /// Register a listener for an accessibility action on a specific node.
