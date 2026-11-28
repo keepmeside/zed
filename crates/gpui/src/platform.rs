@@ -2194,6 +2194,7 @@ impl PlatformInputHandler {
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
         self.cx
             .update(|window, cx| {
+                cx.text_inputs += 1;
                 self.handler
                     .replace_text_in_range(replacement_range, text, window, cx);
             })
@@ -2208,6 +2209,7 @@ impl PlatformInputHandler {
     ) {
         self.cx
             .update(|window, cx| {
+                cx.text_inputs += 1;
                 self.handler.replace_and_mark_text_in_range(
                     range_utf16,
                     new_text,

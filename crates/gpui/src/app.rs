@@ -958,6 +958,8 @@ pub struct App {
     pub(crate) restart_path: Option<PathBuf>,
     pub(crate) restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
+    /// See [`App::text_input_count`].
+    pub(crate) text_inputs: u64,
     pub(crate) propagate_event: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     pub(crate) window_invalidators_by_entity:
@@ -1079,6 +1081,7 @@ impl App {
                 restart_arguments: Vec::new(),
                 window_closed_observers: SingleSubscriberSet::new(),
                 layout_id_buffer: Default::default(),
+                text_inputs: 0,
                 propagate_event: true,
                 prompt_builder: Some(PromptBuilder::Default),
                 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1441,6 +1444,17 @@ impl App {
             window.fast_layers.drop_before_next_frame = true;
         }
         self.refresh_windows();
+    }
+
+    /// How many times the platform has delivered text to an input field
+    /// ([`PlatformInputHandler::replace_text_in_range`] and
+    /// [`PlatformInputHandler::replace_and_mark_text_in_range`]): text an
+    /// input method composes or commits, and characters no key handler took.
+    /// A key an input method consumes reaches no keystroke observer or
+    /// interceptor on any platform, so a change in this count is how an app
+    /// sees typing through one.
+    pub fn text_input_count(&self) -> u64 {
+        self.text_inputs
     }
 
     #[inline(always)]
@@ -3736,6 +3750,85 @@ mod test {
         AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
         TestAppContext, Window,
     };
+
+    #[gpui::test]
+    fn text_an_input_method_delivers_is_counted(cx: &mut TestAppContext) {
+        use crate::{
+            App, Bounds, InputHandler, Pixels, PlatformInputHandler, Point, UTF16Selection,
+        };
+        use std::ops::Range;
+
+        // A field that takes text the way the platforms hand it over when an
+        // input method composes (marked text) and commits it.
+        struct Field;
+        impl InputHandler for Field {
+            fn selected_text_range(
+                &mut self,
+                _: bool,
+                _: &mut Window,
+                _: &mut App,
+            ) -> Option<UTF16Selection> {
+                None
+            }
+            fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+                None
+            }
+            fn text_for_range(
+                &mut self,
+                _: Range<usize>,
+                _: &mut Option<Range<usize>>,
+                _: &mut Window,
+                _: &mut App,
+            ) -> Option<String> {
+                None
+            }
+            fn replace_text_in_range(
+                &mut self,
+                _: Option<Range<usize>>,
+                _: &str,
+                _: &mut Window,
+                _: &mut App,
+            ) {
+            }
+            fn replace_and_mark_text_in_range(
+                &mut self,
+                _: Option<Range<usize>>,
+                _: &str,
+                _: Option<Range<usize>>,
+                _: &mut Window,
+                _: &mut App,
+            ) {
+            }
+            fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+            fn bounds_for_range(
+                &mut self,
+                _: Range<usize>,
+                _: &mut Window,
+                _: &mut App,
+            ) -> Option<Bounds<Pixels>> {
+                None
+            }
+            fn character_index_for_point(
+                &mut self,
+                _: Point<Pixels>,
+                _: &mut Window,
+                _: &mut App,
+            ) -> Option<usize> {
+                None
+            }
+        }
+
+        let window = cx.add_empty_window();
+        let async_window = window.update(|window, cx| window.to_async(cx));
+        let mut field = PlatformInputHandler::new(async_window, Box::new(Field));
+        let app: &TestAppContext = window;
+        assert_eq!(app.update(|cx| cx.text_input_count()), 0);
+
+        field.replace_and_mark_text_in_range(None, "k", None);
+        field.replace_and_mark_text_in_range(Some(0..1), "か", None);
+        field.replace_text_in_range(Some(0..1), "か");
+        assert_eq!(app.update(|cx| cx.text_input_count()), 3);
+    }
 
     #[gpui::test]
     fn trimming_empties_the_sprite_atlas(cx: &mut TestAppContext) {
