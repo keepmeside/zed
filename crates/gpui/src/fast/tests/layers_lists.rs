@@ -384,6 +384,163 @@ mod uniform {
         );
     }
 
+    /// A list whose every row shows the same picture, a sprite in the
+    /// window's sprite atlas.
+    struct PicturePage {
+        picture: std::sync::Arc<crate::RenderImage>,
+        /// A `uniform_list`, or a scrolling `div`.
+        list: bool,
+    }
+
+    impl Render for PicturePage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let picture = self.picture.clone();
+            let row = move || {
+                div().w(px(VIEWPORT_WIDTH)).h(px(ROW_HEIGHT)).child(
+                    crate::img(crate::ImageSource::Render(picture.clone()))
+                        .w(px(10.))
+                        .h(px(10.)),
+                )
+            };
+            let content = if self.list {
+                crate::uniform_list("list", 1000, move |range: Range<usize>, _, _| {
+                    range.map(|_| row()).collect::<Vec<_>>()
+                })
+                .w(px(VIEWPORT_WIDTH))
+                .h(px(VIEWPORT_HEIGHT))
+                .into_any_element()
+            } else {
+                use crate::{InteractiveElement as _, StatefulInteractiveElement as _};
+                div()
+                    .id("scroll")
+                    .overflow_y_scroll()
+                    .w(px(VIEWPORT_WIDTH))
+                    .h(px(VIEWPORT_HEIGHT))
+                    .children((0..200).map(|_| row()))
+                    .into_any_element()
+            };
+            div().size_full().bg(rgb(0xffffff)).child(content)
+        }
+    }
+
+    /// The atlas tiles the window's last frame draws from: its sprites, and
+    /// those of the layers it composites, which a renderer rasterizes into
+    /// tiles. Layer tiles, which are not in the atlas, are left out.
+    fn atlas_tiles(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<u32> {
+        with_window(cx, window, |window, _| {
+            let scene = &window.rendered_frame.scene;
+            let mut tiles: Vec<u32> = scene
+                .polychrome_sprites
+                .iter()
+                .filter(|sprite| {
+                    crate::decode_layer_tile(sprite.tile.texture_id, sprite.tile.tile_id).is_none()
+                })
+                .map(|sprite| sprite.tile.tile_id.0)
+                .collect();
+            for frame in &scene.layers.frames {
+                for operation in frame.content.operations() {
+                    if let crate::scene::PaintOperation::Primitive(
+                        crate::scene::Primitive::PolychromeSprite(sprite),
+                    ) = operation
+                    {
+                        tiles.push(sprite.tile.tile_id.0);
+                    }
+                }
+            }
+            tiles
+        })
+    }
+
+    /// The layers the window's last frame composites from tiles.
+    fn tiled_layers(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<crate::LayerKey> {
+        with_window(cx, window, |window, _| {
+            let frames = &window.rendered_frame.scene.layers.frames;
+            frames.iter().map(|frame| frame.key).collect()
+        })
+    }
+
+    /// Emptying the sprite atlases hands out new tiles for what is drawn
+    /// next, and a renderer may hand out a tile it handed out before for
+    /// another glyph or picture: no layer painted before it may composite
+    /// the atlas tiles it recorded then, nor keep layer tiles rasterized
+    /// from them, which a layer painted again keeps where its tile hashes,
+    /// atlas tiles included, did not change.
+    fn never_draws_tiles_from_before_the_atlas_was_emptied(cx: &mut TestAppContext, list: bool) {
+        let frame = image::Frame::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([0; 4])));
+        let picture = std::sync::Arc::new(crate::RenderImage::new(vec![frame]));
+        let window: AnyWindowHandle = cx
+            .add_window(move |_, _| PicturePage { picture, list })
+            .into();
+        // Layers need view retention, which windows start without unless
+        // `GPUI_VIEW_RETENTION` is set.
+        with_window(cx, window, |window, _| window.set_view_retention(true));
+        open_at(cx, window, 1.);
+        let mut composited = 0;
+        let mut layers_before = Vec::new();
+        for _ in 0..4 {
+            wheel(cx, window, -ROW_HEIGHT);
+            if composites(cx, window) {
+                composited += 1;
+            }
+            layers_before.extend(tiled_layers(cx, window));
+        }
+        assert!(
+            composited > 0,
+            "the layer composites before the atlas is emptied"
+        );
+        assert_eq!(
+            list,
+            layers_before.is_empty(),
+            "only a list's layer replays its rows"
+        );
+        let tiles_before = atlas_tiles(cx, window);
+        assert!(!tiles_before.is_empty(), "the rows draw their picture");
+
+        cx.update(|cx| cx.clear_sprite_atlases());
+        draw(cx, window);
+        let mut composited = 0;
+        for scroll in 0..6 {
+            wheel(cx, window, -ROW_HEIGHT);
+            if composites(cx, window) {
+                composited += 1;
+            }
+            let stale: Vec<u32> = atlas_tiles(cx, window)
+                .into_iter()
+                .filter(|tile| tiles_before.contains(tile))
+                .collect();
+            assert!(
+                stale.is_empty(),
+                "scroll {scroll} after the atlas was emptied draws atlas tiles from before it: {stale:?}"
+            );
+            let kept: Vec<crate::LayerKey> = tiled_layers(cx, window)
+                .into_iter()
+                .filter(|key| layers_before.contains(key))
+                .collect();
+            assert!(
+                kept.is_empty(),
+                "scroll {scroll} after the atlas was emptied composites layers painted before it: {kept:?}"
+            );
+        }
+        assert!(
+            composited > 0,
+            "the layer composites after the atlas is emptied"
+        );
+    }
+
+    #[crate::test]
+    fn a_list_layer_never_draws_tiles_from_before_the_atlas_was_emptied(cx: &mut TestAppContext) {
+        if crate::fast::layers::COMPILED {
+            never_draws_tiles_from_before_the_atlas_was_emptied(cx, true);
+        }
+    }
+
+    #[crate::test]
+    fn a_scroll_layer_never_draws_tiles_from_before_the_atlas_was_emptied(cx: &mut TestAppContext) {
+        if crate::fast::layers::COMPILED {
+            never_draws_tiles_from_before_the_atlas_was_emptied(cx, false);
+        }
+    }
+
     /// How many rows a list without a layer renders: those the viewport
     /// shows, one more when they straddle its edges.
     const SHOWN_ROWS: usize = (VIEWPORT_HEIGHT / ROW_HEIGHT) as usize + 1;

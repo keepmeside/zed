@@ -1428,9 +1428,15 @@ impl App {
     /// keep everything ever drawn. A window that is mid-update is taken out of
     /// `windows` and is skipped, so call this from a task, never inside a
     /// window's update.
+    ///
+    /// The window's scroll layers are dropped too: their tiles were
+    /// rasterized from atlas tiles a renderer may now hand out for other
+    /// glyphs, and a layer painted again keeps every tile whose hash, which
+    /// takes the atlas tiles for the pixels, did not change.
     pub fn clear_sprite_atlases(&mut self) {
-        for window in self.windows.values().flatten() {
+        for window in self.windows.values_mut().flatten() {
             window.sprite_atlas.clear();
+            window.fast_layers.layers.clear();
         }
         self.refresh_windows();
     }
