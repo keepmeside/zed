@@ -1429,14 +1429,16 @@ impl App {
     /// `windows` and is skipped, so call this from a task, never inside a
     /// window's update.
     ///
-    /// The window's scroll layers are dropped too: their tiles were
-    /// rasterized from atlas tiles a renderer may now hand out for other
-    /// glyphs, and a layer painted again keeps every tile whose hash, which
-    /// takes the atlas tiles for the pixels, did not change.
+    /// The window's scroll layers are dropped too, as its next frame starts:
+    /// their tiles were rasterized from atlas tiles a renderer may now hand
+    /// out for other glyphs, and a layer painted again keeps every tile whose
+    /// hash, which takes the atlas tiles for the pixels, did not change. Until
+    /// that frame they are kept, for input that comes before it to have the
+    /// content of a layer composited since painted again first.
     pub fn clear_sprite_atlases(&mut self) {
         for window in self.windows.values_mut().flatten() {
             window.sprite_atlas.clear();
-            window.fast_layers.layers.clear();
+            window.fast_layers.drop_before_next_frame = true;
         }
         self.refresh_windows();
     }

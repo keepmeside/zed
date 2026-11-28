@@ -3562,6 +3562,55 @@ mod input {
         assert_eq!(rebuilds(cx, with.into()), 1);
     }
 
+    /// The sprite atlases are emptied, as an idle trim does from a task,
+    /// and a press comes before the frame that redraws the window: the
+    /// layer composited since its content was painted is still painted
+    /// again before the press, which sees the bounds the page shows.
+    #[crate::test]
+    fn a_press_right_after_the_atlas_is_emptied_sees_current_bounds(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (with, without) = page_with_and_without_layers(cx);
+        assert_eq!(
+            scroll_five_times(cx, with.into()),
+            vec![Some(Decision::Composite); 3]
+        );
+        scroll_five_times(cx, without.into());
+        for window in [with, without] {
+            // In one update, for no frame to be drawn before the press, as
+            // on a platform that draws on its own frame callback: the
+            // trim's update has ended, refreshing every window.
+            let position = point(px(20.), px(50.));
+            cx.update(|cx| {
+                cx.clear_sprite_atlases();
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.refresh();
+                    window.dispatch_event(mouse_down(position), cx);
+                    window.dispatch_event(mouse_up(position), cx);
+                })
+                .unwrap();
+            });
+            assert_eq!(clicks(cx, window), vec![7]);
+        }
+        let seen = |cx: &mut TestAppContext, window: WindowHandle<InputPage>| {
+            window
+                .update(cx, |page, _, _| page.seen.borrow().clone())
+                .unwrap()
+        };
+        let seen_with = seen(cx, with);
+        assert_eq!(
+            seen_with,
+            vec![(
+                7,
+                Bounds::new(point(px(0.), px(40.)), crate::size(px(100.), px(20.))),
+                point(px(20.), px(50.))
+            )]
+        );
+        assert_eq!(seen_with, seen(cx, without));
+        assert_eq!(rebuilds(cx, with.into()), 1);
+    }
+
     #[crate::test]
     fn drag_after_scroll_sees_current_bounds(cx: &mut TestAppContext) {
         if !crate::fast::layers::COMPILED {

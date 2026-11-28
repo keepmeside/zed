@@ -4199,6 +4199,7 @@ impl Window {
     }
 
     fn draw_roots(&mut self, cx: &mut App) {
+        crate::fast::layers::begin_frame(self);
         crate::fast::retained::begin_frame(self, cx);
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();

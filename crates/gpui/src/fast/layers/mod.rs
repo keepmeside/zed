@@ -63,6 +63,9 @@ pub(crate) struct WindowLayers {
     pub(crate) wheel: wheel::WheelDispatch,
     /// When the last wheel event came, for hover to be held still a while.
     pub(crate) hover_freeze: hover_freeze::HoverFreeze,
+    /// Set when the window's sprite atlases were emptied: every layer is
+    /// dropped as the next frame starts. See [`begin_frame`].
+    pub(crate) drop_before_next_frame: bool,
 }
 
 impl Default for WindowLayers {
@@ -80,6 +83,7 @@ impl Default for WindowLayers {
             window_size: None,
             wheel: wheel::WheelDispatch::default(),
             hover_freeze: hover_freeze::HoverFreeze::default(),
+            drop_before_next_frame: false,
         }
     }
 }
@@ -130,6 +134,23 @@ pub(crate) fn active(window: &Window, cx: &App) -> bool {
         && !cx.has_active_drag()
         && !crate::fast::a11y::stale(&window.a11y)
         && !window.is_inspector_picking(cx)
+}
+
+/// Starts a frame: every layer is dropped if the window's sprite atlases
+/// were emptied since the last frame, for the layers to come back under new
+/// keys with every tile rasterized afresh. Their tiles were rasterized from
+/// atlas tiles a renderer may now hand out for other glyphs, and a layer
+/// painted again keeps every tile whose hash, which takes the atlas tiles
+/// for the pixels, did not change.
+///
+/// The layers are kept until then, not dropped with the atlases: input that
+/// comes before the frame still has [`input::before_dispatch`] paint the
+/// content of a layer composited since, in a frame that starts here.
+pub(crate) fn begin_frame(window: &mut Window) {
+    let layers = &mut window.fast_layers;
+    if std::mem::take(&mut layers.drop_before_next_frame) {
+        layers.layers.clear();
+    }
 }
 
 /// Ends the frame being drawn: the scrolls before it are taken in, and the
