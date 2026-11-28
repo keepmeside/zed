@@ -58,6 +58,15 @@ impl PlatformAtlas for MetalAtlas {
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
     }
+
+    fn clear(&self) {
+        // Only the lists are dropped: command buffers still on the GPU retain
+        // the textures they reference until they complete.
+        self.0.lock().clear(|textures| {
+            textures.monochrome_textures = AtlasTextureList::default();
+            textures.polychrome_textures = AtlasTextureList::default();
+        });
+    }
 }
 
 impl AtlasBackend for MetalAtlasTextures {

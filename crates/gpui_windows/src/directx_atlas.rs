@@ -86,6 +86,16 @@ impl PlatformAtlas for DirectXAtlas {
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
     }
+
+    fn clear(&self) {
+        // Only the lists are dropped: D3D11 keeps a texture alive while a
+        // submitted draw still uses it.
+        self.0.lock().clear(|textures| {
+            textures.monochrome_textures = AtlasTextureList::default();
+            textures.polychrome_textures = AtlasTextureList::default();
+            textures.subpixel_textures = AtlasTextureList::default();
+        });
+    }
 }
 
 impl AtlasBackend for DirectXAtlasTextures {

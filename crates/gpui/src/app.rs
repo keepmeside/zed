@@ -1423,6 +1423,18 @@ impl App {
         self.pending_effects.push_back(Effect::RefreshWindows);
     }
 
+    /// Empties every window's sprite atlas and redraws them all, so glyphs,
+    /// icons and images come back only for what is on screen; atlases otherwise
+    /// keep everything ever drawn. A window that is mid-update is taken out of
+    /// `windows` and is skipped, so call this from a task, never inside a
+    /// window's update.
+    pub fn clear_sprite_atlases(&mut self) {
+        for window in self.windows.values().flatten() {
+            window.sprite_atlas.clear();
+        }
+        self.refresh_windows();
+    }
+
     #[inline(always)]
     pub(crate) fn update<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
         self.start_update();
@@ -3716,6 +3728,24 @@ mod test {
         AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
         TestAppContext, Window,
     };
+
+    #[gpui::test]
+    fn trimming_empties_the_sprite_atlas(cx: &mut TestAppContext) {
+        use crate::{ImageSource, RenderImage, img, point, px, size};
+        use std::sync::Arc;
+
+        let frame = image::Frame::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([0; 4])));
+        let image = Arc::new(RenderImage::new(vec![frame]));
+        let window = cx.add_empty_window();
+        window.draw(point(px(0.), px(0.)), size(px(10.), px(10.)), |_, _| {
+            img(ImageSource::Render(image.clone())).into_any_element()
+        });
+        assert!(window.update(|window, _| window.has_image_atlas_entry(&image)));
+
+        let app: &TestAppContext = window;
+        app.update(|cx| cx.clear_sprite_atlases());
+        assert!(!window.update(|window, _| window.has_image_atlas_entry(&image)));
+    }
 
     #[gpui::test]
     fn app_borrow_diagnostics(cx: &mut TestAppContext) {

@@ -122,6 +122,10 @@ impl PlatformAtlas for WgpuAtlas {
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
     }
+
+    fn clear(&self) {
+        WgpuAtlas::clear(self);
+    }
 }
 
 impl AtlasBackend for WgpuAtlasTextures {

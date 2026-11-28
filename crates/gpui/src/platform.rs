@@ -1877,6 +1877,11 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
+    /// Drops every tile and texture, so frames painted afterwards upload only
+    /// what they draw again. Frames still on the GPU keep their own texture
+    /// references; only the atlas's lists are dropped.
+    fn clear(&self) {}
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
@@ -2005,6 +2010,12 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
+    }
+
+    fn clear(&self) {
+        // Tile ids keep counting up, so a tile handed out before the clear is
+        // never mistaken for one handed out after it.
+        self.0.lock().clear(|_| {});
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
