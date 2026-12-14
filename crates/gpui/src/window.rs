@@ -2165,22 +2165,12 @@ impl Window {
             }
         }));
         platform_window.on_resize(Box::new({
-            let mut cx = cx.to_async();
-            move |_, _| {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .with_context(|| format!("handling resize for window {:?}", handle.window_id()))
-                    .log_err();
-            }
+            let cx = cx.to_async();
+            move |_, _| Window::bounds_changed_now_or_after_update(handle, &cx, "resize")
         }));
         platform_window.on_moved(Box::new({
-            let mut cx = cx.to_async();
-            move || {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .with_context(|| format!("handling move for window {:?}", handle.window_id()))
-                    .log_err();
-            }
+            let cx = cx.to_async();
+            move || Window::bounds_changed_now_or_after_update(handle, &cx, "move")
         }));
         // CDXC:DisplayChange 2026-10-27 WHY:
         // Plugging in or unplugging a monitor on Windows makes code inside an App update call `SetWindowPos`, which sends `WM_MOVE` before it returns; when that lands the window on another monitor the platform reports a display change while App is still borrowed, and `AsyncApp::update` panicked with "RefCell already borrowed", closing the app. Run the update now when App is free, and otherwise defer it to the foreground executor so the window still learns its new display.
@@ -3112,6 +3102,32 @@ impl Window {
         self.bounds_observers
             .clone()
             .retain(|callback| callback(self, cx));
+    }
+
+    /// CDXC:AppModal 2026-12-14 WHY:
+    /// AppKit reports a window's new size or position synchronously from inside the call that changed it (`setStyleMask:`, `addChildWindow:`, `setFrame:`), and a window's `open_window` closure, where the app's popups, toasts and the hidden New Thread picker drop their system frame and attach to the main window, always runs inside an App update. The report then found App borrowed and was dropped with "RefCell already borrowed" on every launch, leaving the window laid out at its old size. Apply it now when App is free, and otherwise right after the current update (as `on_display_changed` does), reading the bounds the window has by then. A window closed in between has nothing left to update.
+    fn bounds_changed_now_or_after_update(
+        handle: AnyWindowHandle,
+        cx: &crate::AsyncApp,
+        event: &'static str,
+    ) {
+        let apply = move |cx: &mut App| handle.update(cx, |_, window, cx| window.bounds_changed(cx));
+        if let Some(result) = cx.try_update(apply) {
+            result
+                .with_context(|| format!("handling {event} for window {:?}", handle.window_id()))
+                .log_err();
+            return;
+        }
+        cx.foreground_executor()
+            .spawn({
+                let cx = cx.clone();
+                async move {
+                    if cx.try_update(apply).is_none() {
+                        log::error!("{event} of {handle:?} dropped: app unavailable");
+                    }
+                }
+            })
+            .detach();
     }
 
     fn display_changed(handle: AnyWindowHandle, cx: &mut App) {
