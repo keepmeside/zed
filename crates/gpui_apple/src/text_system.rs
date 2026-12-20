@@ -558,16 +558,26 @@ impl AppleTextSystemState {
         let mut max_descent = 0.0f32;
 
         {
-            let mut text = text;
             // CoreText merges adjacent runs that end up in equal fonts, including runs of
             // different fonts that fall back to the same one, so every other run that inserts
             // text is set a hair larger to keep ligatures from forming across them. The first
             // run keeps its exact size: SF tracks by its exact point size, and a nudged size
             // draws wider or narrower than AppKit sets the same text.
             let mut break_ligature = false;
+            // A run's length can end inside a character (a caller that measured in another
+            // unit), and `split_at` there panicked. Each run's end is floored to a character
+            // boundary, the cut part goes to the next run, and a run left empty is skipped, so
+            // the runs still cover the text exactly once (Ghostex zed 69244ba3f6).
+            let mut cursor = 0usize;
+            let mut run_end = 0usize;
             for run in font_runs {
-                let text_run;
-                (text_run, text) = text.split_at(run.len);
+                run_end = run_end.saturating_add(run.len).min(text.len());
+                let end = text.floor_char_boundary(run_end).max(cursor);
+                if end == cursor {
+                    continue;
+                }
+                let text_run = &text[cursor..end];
+                cursor = end;
 
                 let utf16_start = string.char_len(); // insert at end of string
                 // note: replace_str may silently ignore codepoints it dislikes (e.g., BOM at start of string)
@@ -860,6 +870,48 @@ mod tests {
         );
         assert_eq!(layout.len, 6);
         assert!(!layout.runs.is_empty());
+    }
+
+    #[test]
+    fn layout_line_clamps_runs_to_char_boundaries() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let other_id = fonts.font_id(&font("Times")).unwrap();
+        // A run ending one byte into the 3-byte 中 must not split it.
+        let text = "\u{4e2d}";
+        let layout = fonts.layout_line(
+            text,
+            px(16.),
+            &[
+                FontRun { font_id, len: 1 },
+                FontRun {
+                    font_id: other_id,
+                    len: 2,
+                },
+            ],
+        );
+        assert_eq!(layout.len, text.len());
+        let glyphs: usize = layout.runs.iter().map(|run| run.glyphs.len()).sum();
+        assert_eq!(glyphs, 1);
+        // Runs that split several characters still cover every byte exactly once.
+        let text = "a\u{e9}\u{4e2d}b";
+        let runs = [
+            FontRun { font_id, len: 2 },
+            FontRun {
+                font_id: other_id,
+                len: 2,
+            },
+            FontRun { font_id, len: 3 },
+        ];
+        let layout = fonts.layout_line(text, px(16.), &runs);
+        assert_eq!(layout.len, text.len());
+        let mut indices: Vec<usize> = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .collect();
+        indices.sort_unstable();
+        assert_eq!(indices, vec![0, 1, 3, 6]);
     }
 
     #[test]
