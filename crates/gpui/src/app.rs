@@ -878,6 +878,20 @@ enum PlatformOwnedDragState {
     RestoredInSourceWindow,
 }
 
+/// What [`App::evict_images_unused_since`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageEviction {
+    /// A window that blocks has not drawn since the epoch began; nothing was evicted.
+    Waiting,
+    /// The images evicted and the bytes of their decoded frames.
+    Done {
+        /// How many images left the cache.
+        images: usize,
+        /// Their decoded size, 4 bytes per pixel of every frame.
+        bytes: usize,
+    },
+}
+
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
@@ -947,6 +961,10 @@ pub struct App {
 
     // assets
     pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
+    /// The current asset epoch ([`App::begin_asset_epoch`]) and the epoch each cached asset
+    /// was last asked for in, which [`App::evict_images_unused_since`] reads.
+    pub(crate) asset_epoch: u64,
+    asset_last_used: FxHashMap<(TypeId, u64), u64>,
     asset_source: Arc<dyn AssetSource>,
     pub(crate) svg_renderer: SvgRenderer,
     http_client: Arc<dyn HttpClient>,
@@ -1040,6 +1058,8 @@ impl App {
                 hang_monitor: None,
                 svg_renderer: SvgRenderer::new(asset_source.clone()),
                 loading_assets: Default::default(),
+                asset_epoch: 0,
+                asset_last_used: Default::default(),
                 asset_source,
                 http_client,
                 globals_by_type: Default::default(),
@@ -3167,12 +3187,14 @@ impl App {
     pub fn remove_asset<A: Asset>(&mut self, source: &A::Source) {
         let asset_id = (TypeId::of::<A>(), hash(source));
         self.loading_assets.remove(&asset_id);
+        self.asset_last_used.remove(&asset_id);
     }
 
     /// Ghostex: removes an asset from GPUI's cache and hands back what it had loaded, so a
     /// decoded image can be taken out of the windows' atlases too.
     pub(crate) fn take_asset<A: Asset>(&mut self, source: &A::Source) -> Option<A::Output> {
         let asset_id = (TypeId::of::<A>(), hash(source));
+        self.asset_last_used.remove(&asset_id);
         self.loading_assets
             .remove(&asset_id)?
             .downcast_ref::<CachedLoad<A::Output>>()?
@@ -3197,6 +3219,7 @@ impl App {
 
     pub(crate) fn asset_entry<A: Asset>(&mut self, source: &A::Source) -> &CachedLoad<A::Output> {
         let asset_id = (TypeId::of::<A>(), hash(source));
+        self.asset_last_used.insert(asset_id, self.asset_epoch);
         if !self.loading_assets.contains_key(&asset_id) {
             let future = A::load(source.clone(), self);
             let entry = CachedLoad::new(future, self);
@@ -3206,6 +3229,81 @@ impl App {
             .get(&asset_id)
             .and_then(|entry| entry.downcast_ref())
             .expect("asset cache entries are keyed by their asset type")
+    }
+
+    /// Starts a new asset epoch and returns it. Every asset asked for from now on (an `img`
+    /// drawn, [`Window::use_asset`], [`Window::get_asset`], [`App::fetch_asset`]) is stamped
+    /// with it, and every window records the epoch of the last frame it drew, so a later
+    /// [`App::evict_images_unused_since`] with this epoch can tell which pictures no frame
+    /// has used since. Stella starts one on each idle memory trim.
+    pub fn begin_asset_epoch(&mut self) -> u64 {
+        self.asset_epoch += 1;
+        self.asset_epoch
+    }
+
+    /// Drops every loaded image asset (an `img` of an embedded or file resource, or of an
+    /// [`Image`]) that no frame asked for since `epoch` began, with its tiles in every
+    /// window's atlas; an image drawn again later is decoded again. Loading entries and
+    /// other assets are kept.
+    ///
+    /// Nothing is evicted, and [`ImageEviction::Waiting`] is returned, while a window that
+    /// blocks has not drawn a frame in `epoch` or later, because its pictures may not have
+    /// been asked for yet: a window blocks once it has drawn a frame and while its platform
+    /// window is ordered in ([`PlatformWindow::is_ordered_in`]: shown, minimized, or hidden
+    /// with the app). With `wait_for_hidden_windows` false, only windows someone can see
+    /// ([`Window::is_visible`]) block, for memory pressure; the others reload their pictures
+    /// when shown. A window that is mid-update is skipped, so call this from a task.
+    pub fn evict_images_unused_since(
+        &mut self,
+        epoch: u64,
+        wait_for_hidden_windows: bool,
+    ) -> ImageEviction {
+        let blocked = self.windows.values().flatten().any(|window| {
+            window.last_drawn_epoch.is_some_and(|drawn| drawn < epoch)
+                && window.platform_window.is_ordered_in()
+                && (wait_for_hidden_windows || window.is_visible())
+        });
+        if blocked {
+            return ImageEviction::Waiting;
+        }
+        let image_types = crate::elements::image_asset_type_ids();
+        let stale: Vec<(TypeId, u64)> = self
+            .loading_assets
+            .iter()
+            .filter(|(asset_id, entry)| {
+                image_types.contains(&asset_id.0)
+                    && self
+                        .asset_last_used
+                        .get(*asset_id)
+                        .is_none_or(|used| *used < epoch)
+                    && entry
+                        .downcast_ref::<CachedLoad<crate::elements::ImageAssetResult>>()
+                        .is_some_and(|load| load.get().is_some())
+            })
+            .map(|(asset_id, _)| *asset_id)
+            .collect();
+        let mut images = 0;
+        let mut bytes = 0;
+        for asset_id in stale {
+            self.asset_last_used.remove(&asset_id);
+            let Some(entry) = self.loading_assets.remove(&asset_id) else {
+                continue;
+            };
+            images += 1;
+            let loaded = entry
+                .downcast_ref::<CachedLoad<crate::elements::ImageAssetResult>>()
+                .and_then(CachedLoad::get);
+            if let Some(Ok(image)) = loaded {
+                bytes += (0..image.frame_count())
+                    .map(|frame| {
+                        let size = image.size(frame);
+                        size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4
+                    })
+                    .sum::<usize>();
+                self.drop_image(image, None);
+            }
+        }
+        ImageEviction::Done { images, bytes }
     }
 
     /// Obtain a new [`FocusHandle`], which allows you to track and manipulate the keyboard focus

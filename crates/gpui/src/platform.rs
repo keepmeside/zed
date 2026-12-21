@@ -1397,6 +1397,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         false
     }
     fn schedule_frame(&self) {}
+    /// Whether the window is in the window list: shown (even if covered or on another Space),
+    /// minimized, or hidden with its app. A window that is ordered out (closed to the user but
+    /// kept, or never shown) is not, and draws no frames until it is shown again.
+    fn is_ordered_in(&self) -> bool {
+        true
+    }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 

@@ -623,6 +623,17 @@ impl ImageSource {
 #[derive(Clone)]
 enum ImageDecoder {}
 
+/// What both image assets load to.
+pub(crate) type ImageAssetResult = Result<Arc<RenderImage>, ImageCacheError>;
+
+/// The asset types an `img` caches decoded pictures under, for [`App::evict_images_unused_since`].
+pub(crate) fn image_asset_type_ids() -> [std::any::TypeId; 2] {
+    [
+        std::any::TypeId::of::<ImgResourceLoader>(),
+        std::any::TypeId::of::<AssetLogger<ImageDecoder>>(),
+    ]
+}
+
 impl Asset for ImageDecoder {
     type Source = Arc<Image>;
     type Output = Result<Arc<RenderImage>, ImageCacheError>;

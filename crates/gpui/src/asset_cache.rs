@@ -355,4 +355,242 @@ mod tests {
             }
         }
     }
+
+    mod image_eviction {
+        use super::*;
+        use crate::{
+            AnyWindowHandle, Context, Image, ImageEviction, ImageFormat, ImageSource,
+            ImgResourceLoader, IntoElement, ParentElement, Render, Styled, Window,
+            WindowVisibility, div, img, px,
+        };
+
+        struct ImagesView {
+            images: Vec<Arc<Image>>,
+        }
+
+        impl Render for ImagesView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children(
+                    self.images
+                        .iter()
+                        .map(|image| img(image.clone()).size(px(10.))),
+                )
+            }
+        }
+
+        fn svg_image(color: &str) -> Arc<Image> {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Svg,
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="{color}"/></svg>"#
+                )
+                .into_bytes(),
+            ))
+        }
+
+        fn cached(cx: &mut TestAppContext, image: &Arc<Image>) -> bool {
+            cx.update(|cx| ImageSource::Image(image.clone()).is_asset_cached(cx))
+        }
+
+        fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .expect("window is open");
+        }
+
+        /// A window showing `images`, drawn again once they have loaded.
+        fn window_showing(
+            cx: &mut TestAppContext,
+            images: Vec<Arc<Image>>,
+        ) -> crate::WindowHandle<ImagesView> {
+            let window = cx.add_window(|_, _| ImagesView { images });
+            cx.run_until_parked();
+            draw(cx, window.into());
+            window
+        }
+
+        fn show(
+            cx: &mut TestAppContext,
+            window: crate::WindowHandle<ImagesView>,
+            images: Vec<Arc<Image>>,
+        ) {
+            window
+                .update(cx, |view, _, cx| {
+                    view.images = images;
+                    cx.notify();
+                })
+                .expect("window is open");
+            draw(cx, window.into());
+        }
+
+        #[gpui::test]
+        fn evicts_images_unused_since_epoch(cx: &mut TestAppContext) {
+            let (used, unused) = (svg_image("red"), svg_image("blue"));
+            let window = window_showing(cx, vec![used.clone(), unused.clone()]);
+            assert!(cached(cx, &used) && cached(cx, &unused));
+
+            let epoch = cx.update(|cx| cx.begin_asset_epoch());
+            show(cx, window, vec![used.clone()]);
+            let eviction = cx.update(|cx| cx.evict_images_unused_since(epoch, true));
+            // A 4-unit SVG decodes at twice its size: 8 × 8 × 4 bytes.
+            assert_eq!(
+                eviction,
+                ImageEviction::Done {
+                    images: 1,
+                    bytes: 256
+                }
+            );
+            assert!(cached(cx, &used));
+            assert!(!cached(cx, &unused));
+
+            // The evicted image loads again the next time a frame draws it.
+            show(cx, window, vec![used.clone(), unused.clone()]);
+            cx.run_until_parked();
+            assert!(cached(cx, &unused));
+        }
+
+        #[gpui::test]
+        fn trim_without_a_frame_evicts_nothing(cx: &mut TestAppContext) {
+            let (first, second) = (svg_image("red"), svg_image("blue"));
+            let window = window_showing(cx, vec![first.clone(), second.clone()]);
+            let epoch = cx.update(|cx| cx.begin_asset_epoch());
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(epoch, true)),
+                ImageEviction::Waiting
+            );
+            // A second epoch before any frame waits too.
+            let later = cx.update(|cx| cx.begin_asset_epoch());
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(later, false)),
+                ImageEviction::Waiting
+            );
+            assert!(cached(cx, &first) && cached(cx, &second));
+            // Once the window has drawn past the epoch, what it still shows stays.
+            draw(cx, window.into());
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(epoch, true)),
+                ImageEviction::Done {
+                    images: 0,
+                    bytes: 0
+                }
+            );
+            assert!(cached(cx, &first) && cached(cx, &second));
+        }
+
+        #[gpui::test]
+        fn undrawn_window_blocks_eviction(cx: &mut TestAppContext) {
+            let (shown, other) = (svg_image("red"), svg_image("blue"));
+            let drawing = window_showing(cx, vec![shown.clone()]);
+            let covered = window_showing(cx, vec![other.clone()]);
+            let epoch = cx.update(|cx| cx.begin_asset_epoch());
+            draw(cx, drawing.into());
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(epoch, true)),
+                ImageEviction::Waiting
+            );
+            assert!(cached(cx, &other));
+
+            // Under pressure only windows someone can see are waited for.
+            cx.test_window(covered.into())
+                .simulate_visibility_change(WindowVisibility::Hidden);
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(epoch, true)),
+                ImageEviction::Waiting
+            );
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(epoch, false)),
+                ImageEviction::Done {
+                    images: 1,
+                    bytes: 256
+                }
+            );
+            assert!(cached(cx, &shown));
+            assert!(!cached(cx, &other));
+        }
+
+        #[gpui::test]
+        fn ordered_out_window_does_not_block_eviction(cx: &mut TestAppContext) {
+            let (shown, unused) = (svg_image("red"), svg_image("blue"));
+            let drawing = window_showing(cx, vec![shown.clone(), unused.clone()]);
+            let never_drawn = cx.add_window(|_, _| ImagesView { images: Vec::new() });
+            cx.update_window(never_drawn.into(), |_, window, _| {
+                window.last_drawn_epoch = None;
+            })
+            .expect("window is open");
+            let ordered_out = cx.add_window(|_, _| ImagesView { images: Vec::new() });
+            cx.test_window(ordered_out.into())
+                .simulate_ordered_in(false);
+
+            let epoch = cx.update(|cx| cx.begin_asset_epoch());
+            show(cx, drawing, vec![shown.clone()]);
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(epoch, true)),
+                ImageEviction::Done {
+                    images: 1,
+                    bytes: 256
+                }
+            );
+            assert!(cached(cx, &shown));
+            assert!(!cached(cx, &unused));
+
+            // Ordered in again, the window blocks until it draws.
+            cx.test_window(ordered_out.into()).simulate_ordered_in(true);
+            let next = cx.update(|cx| cx.begin_asset_epoch());
+            draw(cx, drawing.into());
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(next, true)),
+                ImageEviction::Waiting
+            );
+        }
+
+        #[gpui::test]
+        fn loading_image_is_not_evicted(cx: &mut TestAppContext) {
+            let missing = Resource::Embedded("missing-picture.svg".into());
+            assert!(
+                cx.update(|cx| cx.fetch_asset::<ImgResourceLoader>(&missing))
+                    .is_none()
+            );
+            let epoch = cx.update(|cx| cx.begin_asset_epoch());
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(epoch, true)),
+                ImageEviction::Done {
+                    images: 0,
+                    bytes: 0
+                }
+            );
+            assert!(cx.update(|cx| cx.has_asset::<ImgResourceLoader>(&missing)));
+
+            // Loaded (here as an error), it goes; an error frees no pixels.
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(epoch, true)),
+                ImageEviction::Done {
+                    images: 1,
+                    bytes: 0
+                }
+            );
+            assert!(!cx.update(|cx| cx.has_asset::<ImgResourceLoader>(&missing)));
+        }
+
+        #[gpui::test]
+        fn non_image_assets_are_kept(cx: &mut TestAppContext) {
+            let (sender, receiver) = oneshot::channel();
+            let source = TestAssetSource::new(7, [receiver]);
+            assert_eq!(cx.update(|cx| cx.fetch_asset::<TestAsset>(&source)), None);
+            assert!(sender.send(Ok(1)).is_ok());
+            cx.run_until_parked();
+            let epoch = cx.update(|cx| cx.begin_asset_epoch());
+            assert_eq!(
+                cx.update(|cx| cx.evict_images_unused_since(epoch, true)),
+                ImageEviction::Done {
+                    images: 0,
+                    bytes: 0
+                }
+            );
+            assert!(cx.update(|cx| cx.has_asset::<TestAsset>(&source)));
+            assert_eq!(
+                cx.update(|cx| cx.fetch_asset::<TestAsset>(&source)),
+                Some(Ok(1))
+            );
+        }
+    }
 }

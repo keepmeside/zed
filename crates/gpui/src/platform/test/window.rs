@@ -36,6 +36,7 @@ pub(crate) struct TestWindowState {
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     visibility: WindowVisibility,
+    ordered_in: bool,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
@@ -111,6 +112,7 @@ impl TestWindow {
             input_callback: None,
             active_status_change_callback: None,
             visibility: WindowVisibility::Visible,
+            ordered_in: true,
             visibility_callback: None,
             hover_status_change_callback: None,
             resize_callback: None,
@@ -178,6 +180,11 @@ impl TestWindow {
             callback(visibility);
             self.0.lock().visibility_callback = Some(callback);
         }
+    }
+
+    /// Orders the window out of (or back into) the window list ([`PlatformWindow::is_ordered_in`]).
+    pub fn simulate_ordered_in(&self, ordered_in: bool) {
+        self.0.lock().ordered_in = ordered_in;
     }
 
     /// Moves the window to the display with the given ID.
@@ -316,6 +323,10 @@ impl TestWindow {
 }
 
 impl PlatformWindow for TestWindow {
+    fn is_ordered_in(&self) -> bool {
+        self.0.lock().ordered_in
+    }
+
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
         let state = self.0.lock();
         state

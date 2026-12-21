@@ -1336,6 +1336,9 @@ pub struct Window {
     pub(crate) button_layout_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) active: Rc<Cell<bool>>,
     visibility: WindowVisibility,
+    /// The asset epoch ([`App::begin_asset_epoch`]) of the last frame this window drew; `None`
+    /// until its first frame.
+    pub(crate) last_drawn_epoch: Option<u64>,
     pub(crate) visibility_observers:
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     pub(crate) hovered: Rc<Cell<bool>>,
@@ -2467,6 +2470,7 @@ impl Window {
             button_layout_observers: SingleSubscriberSet::new(),
             active,
             visibility,
+            last_drawn_epoch: None,
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
@@ -4110,6 +4114,7 @@ impl Window {
             self.refresh();
         }
         self.needs_present.set(true);
+        self.last_drawn_epoch = Some(cx.asset_epoch);
 
         #[cfg(feature = "profiler")]
         {

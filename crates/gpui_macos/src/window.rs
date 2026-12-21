@@ -59,6 +59,7 @@ use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
@@ -2435,6 +2436,23 @@ impl PlatformWindow for MacWindow {
 
     fn supports_shader_effects(&self) -> bool {
         true
+    }
+
+    fn is_ordered_in(&self) -> bool {
+        let state = self.0.lock();
+        let window = state.native_window;
+        unsafe {
+            let ns_visible: Bool = msg_send![window, isVisible];
+            let miniaturized: Bool = msg_send![window, isMiniaturized];
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let app_hidden: Bool = msg_send![app, isHidden];
+            window_is_ordered_in(
+                ns_visible.as_bool(),
+                miniaturized.as_bool(),
+                app_hidden.as_bool(),
+                ORDERED_IN_WHEN_APP_HID.with_borrow(|windows| windows.contains(&(window as usize))),
+            )
+        }
     }
 
     fn draw(&self, scene: &gpui::Scene) {
@@ -5121,9 +5139,70 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
     }
 }
 
+thread_local! {
+    /// The windows that were in the window list when the app was last hidden (Cmd+H), until it is
+    /// shown again: AppKit reports `isVisible` NO for every window of a hidden app.
+    static ORDERED_IN_WHEN_APP_HID: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+/// Notes which windows are in the window list as the app hides (`applicationWillHide:`).
+pub(crate) fn note_app_will_hide() {
+    let mut visible = HashSet::new();
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let windows: *mut AnyObject = msg_send![app, windows];
+        let count: usize = msg_send![windows, count];
+        for index in 0..count {
+            let window: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+            let is_visible: Bool = msg_send![window, isVisible];
+            if is_visible.as_bool() {
+                visible.insert(window as usize);
+            }
+        }
+    }
+    ORDERED_IN_WHEN_APP_HID.set(visible);
+}
+
+/// Forgets the hidden app's windows once it is shown again (`applicationDidUnhide:`).
+pub(crate) fn note_app_did_unhide() {
+    ORDERED_IN_WHEN_APP_HID.with_borrow_mut(HashSet::clear);
+}
+
+/// [`PlatformWindow::is_ordered_in`] for a window: shown (`isVisible`, which stays YES while it
+/// is covered or on another Space), minimized, or shown when its app was hidden.
+fn window_is_ordered_in(
+    ns_visible: bool,
+    miniaturized: bool,
+    app_hidden: bool,
+    ordered_in_when_app_hid: bool,
+) -> bool {
+    ns_visible || miniaturized || (app_hidden && ordered_in_when_app_hid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_blocks_eviction_truth_table() {
+        // (isVisible, isMiniaturized, app hidden, shown when the app hid) -> ordered in
+        let cases = [
+            ((true, false, false, false), true),
+            ((false, true, false, false), true),
+            ((false, false, true, true), true),
+            ((false, false, true, false), false),
+            ((false, false, false, false), false),
+            ((false, false, false, true), false),
+            ((false, true, true, false), true),
+        ];
+        for ((visible, minimized, hidden, was_shown), expected) in cases {
+            assert_eq!(
+                window_is_ordered_in(visible, minimized, hidden, was_shown),
+                expected,
+                "visible {visible}, minimized {minimized}, app hidden {hidden}, shown when hid {was_shown}"
+            );
+        }
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {

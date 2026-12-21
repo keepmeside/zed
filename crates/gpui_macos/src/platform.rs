@@ -155,6 +155,14 @@ unsafe fn build_classes() {
                 sel!(onSystemWake:),
                 on_system_wake as extern "C-unwind" fn(_, Sel, *mut AnyObject),
             );
+            decl.add_method(
+                sel!(applicationWillHide:),
+                app_will_hide as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(applicationDidUnhide:),
+                app_did_unhide as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
 
             decl.register()
         }
@@ -1412,6 +1420,14 @@ extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut
             .on_keyboard_layout_change
             .get_or_insert(callback);
     }
+}
+
+extern "C-unwind" fn app_will_hide(_: &AnyObject, _: Sel, _: *mut AnyObject) {
+    crate::window::note_app_will_hide();
+}
+
+extern "C-unwind" fn app_did_unhide(_: &AnyObject, _: Sel, _: *mut AnyObject) {
+    crate::window::note_app_did_unhide();
 }
 
 extern "C-unwind" fn on_screen_parameters_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
