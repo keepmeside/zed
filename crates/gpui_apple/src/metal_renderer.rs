@@ -154,6 +154,9 @@ pub struct MetalRenderer {
     pub(crate) is_unified_memory: bool,
     presents_with_transaction: bool,
     display_link_mode: DisplayLinkMode,
+    /// The drawable size to go back to while the layer's drawables are released
+    /// ([`MetalRenderer::release_drawables`]); `None` while they are not.
+    released_drawable_size: Option<CGSize>,
     /// For headless rendering, tracks whether output should be opaque
     pub(crate) opaque: bool,
     pub(crate) command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -473,6 +476,7 @@ impl MetalRenderer {
             layer,
             presents_with_transaction: false,
             display_link_mode: DisplayLinkMode::Detached,
+            released_drawable_size: None,
             is_apple_gpu,
             is_unified_memory,
             opaque,
@@ -569,9 +573,15 @@ impl MetalRenderer {
     /// Ghostex: the path textures are not reallocated here. A live resize calls this for every
     /// frame and most frames draw no path, so the textures are dropped and the next frame that
     /// draws a path allocates them at its own size (`ensure_window_path_textures`).
+    ///
+    /// Stella: while the drawables are released the new size is only remembered, for
+    /// [`MetalRenderer::restore_drawables`].
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        if let Some(layer) = &self.layer {
-            layer.setDrawableSize(CGSize::new(size.width.0 as f64, size.height.0 as f64));
+        let size = CGSize::new(size.width.0 as f64, size.height.0 as f64);
+        if let Some(remembered) = &mut self.released_drawable_size {
+            *remembered = size;
+        } else if let Some(layer) = &self.layer {
+            layer.setDrawableSize(size);
         }
         self.release_window_path_textures();
         crate::fast::layers::TileCache::clear(&mut self.fast_layers);
@@ -602,6 +612,40 @@ impl MetalRenderer {
         .sum::<usize>();
         self.release_window_path_textures();
         pool_bytes + tile_bytes + path_bytes
+    }
+
+    /// Stella: frees the layer's window-sized drawables (two or three IOSurfaces of 4 bytes per
+    /// pixel) while nobody can see the window, by shrinking the layer to 1×1, and the scroll
+    /// layers' tiles. The size is remembered for [`MetalRenderer::restore_drawables`]; a
+    /// resize meanwhile only updates it. Lowering `maximumDrawableCount` on a live layer frees
+    /// nothing, a 1×1 size does (measured 60 MB for a 2880×1800 window).
+    pub fn release_drawables(&mut self) {
+        let Some(layer) = &self.layer else {
+            return;
+        };
+        if self.released_drawable_size.is_none() {
+            self.released_drawable_size = Some(layer.drawableSize());
+            layer.setDrawableSize(CGSize::new(1.0, 1.0));
+        }
+        crate::fast::layers::TileCache::clear(&mut self.fast_layers);
+    }
+
+    /// Stella: gives the layer its drawable size back after
+    /// [`MetalRenderer::release_drawables`]; returns whether it was released. The window draws
+    /// a full frame next, since the picture the layer showed went with its drawables.
+    pub fn restore_drawables(&mut self) -> bool {
+        let Some(size) = self.released_drawable_size.take() else {
+            return false;
+        };
+        if let Some(layer) = &self.layer {
+            layer.setDrawableSize(size);
+        }
+        true
+    }
+
+    /// Whether the layer's drawables are released ([`MetalRenderer::release_drawables`]).
+    pub fn drawables_released(&self) -> bool {
+        self.released_drawable_size.is_some()
     }
 
     /// Ghostex: frees the window-sized path textures (about 4 bytes per drawable pixel, ~28 MB
@@ -692,15 +736,22 @@ impl MetalRenderer {
                 return;
             }
         };
+        // Stella: a frame never draws into a released layer, whatever order AppKit sends the
+        // occlusion and display callbacks in. A display link drawable handed out while it was
+        // released is 1×1, so the frame takes a full-size one from the layer instead.
+        let restored = self.restore_drawables();
+        if restored && let DisplayLinkMode::Attached { drawable } = &mut self.display_link_mode {
+            drawable.take();
+        }
         let drawable = match &mut self.display_link_mode {
-            DisplayLinkMode::Attached { drawable } => {
+            DisplayLinkMode::Attached { drawable } if !restored => {
                 let Some(drawable) = drawable.take() else {
                     log::error!("skipped a frame drawn outside its display link's update");
                     return;
                 };
                 drawable
             }
-            DisplayLinkMode::Detached => {
+            DisplayLinkMode::Attached { .. } | DisplayLinkMode::Detached => {
                 let Some(drawable) = layer.nextDrawable() else {
                     log::error!(
                         "failed to retrieve next drawable, drawable size: {:?}",
@@ -2729,6 +2780,58 @@ mod tests {
         renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
         renderer.render_to_image(&Scene::default())?;
         assert!(renderer.instance_buffer_pool.lock().buffers.len() <= 1);
+        Ok(())
+    }
+
+    fn layer_size(renderer: &MetalRenderer) -> (f64, f64) {
+        let size = renderer.layer().expect("window renderer has a layer").drawableSize();
+        (size.width, size.height)
+    }
+
+    #[test]
+    fn release_and_restore_drawables() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(48)));
+        renderer.release_drawables();
+        assert!(renderer.drawables_released());
+        assert_eq!(layer_size(&renderer), (1.0, 1.0));
+        // Released twice keeps the first remembered size.
+        renderer.release_drawables();
+        assert!(renderer.restore_drawables());
+        assert_eq!(layer_size(&renderer), (64.0, 48.0));
+        assert!(!renderer.restore_drawables());
+
+        // A resize while released is what restoring applies.
+        renderer.release_drawables();
+        renderer.update_drawable_size(size(DevicePixels(128), DevicePixels(32)));
+        assert_eq!(layer_size(&renderer), (1.0, 1.0));
+        assert!(renderer.restore_drawables());
+        assert_eq!(layer_size(&renderer), (128.0, 32.0));
+        Ok(())
+    }
+
+    #[test]
+    fn draw_restores_a_released_layer() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
+        renderer.release_drawables();
+        renderer.draw(&Scene::default());
+        assert!(!renderer.drawables_released());
+        assert_eq!(layer_size(&renderer), (64.0, 64.0));
+
+        // A display link drawable handed out while released (1×1) is not drawn into.
+        renderer.release_drawables();
+        let small = renderer
+            .layer()
+            .and_then(|layer| layer.nextDrawable())
+            .context("released layer still supplies a drawable")?;
+        assert_eq!(small.texture().width(), 1);
+        renderer.set_display_link_attached(true);
+        assert!(renderer.set_frame_drawable(Some(small)).is_none());
+        renderer.draw(&Scene::default());
+        assert_eq!(layer_size(&renderer), (64.0, 64.0));
+        assert!(renderer.set_frame_drawable(None).is_none());
+        renderer.set_display_link_attached(false);
         Ok(())
     }
 

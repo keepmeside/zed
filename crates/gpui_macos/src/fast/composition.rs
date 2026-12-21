@@ -767,6 +767,10 @@ unsafe fn create_gpui_surface(
 
     let scale_factor = state.scale_factor();
     renderer.update_drawable_size(state.content_size().to_device_pixels(scale_factor));
+    // A surface made while the window cannot be seen starts released, like the others.
+    if state.renderer.drawables_released() {
+        renderer.release_drawables();
+    }
     set_contents_scale(&renderer, scale_factor);
     unsafe {
         let _: () = msg_send![
@@ -820,6 +824,18 @@ pub(crate) fn release_gpu_memory(state: &mut MacWindowState) -> usize {
         .values_mut()
         .map(|surface| surface.renderer.release_gpu_memory())
         .sum()
+}
+
+/// Releases (`release`) or restores the drawables of every GPUI surface while the window cannot
+/// be seen ([`renderer::Renderer::release_drawables`]).
+pub(crate) fn set_drawables_released(state: &mut MacWindowState, release: bool) {
+    for surface in state.fast_composition.gpui_surfaces.values_mut() {
+        if release {
+            surface.renderer.release_drawables();
+        } else {
+            surface.renderer.restore_drawables();
+        }
+    }
 }
 
 /// Follows the window's new drawable size on every GPUI surface.

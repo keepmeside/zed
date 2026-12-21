@@ -739,6 +739,9 @@ pub(crate) struct MacWindowState {
     frame_source: FrameSource,
     pub(crate) renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
+    /// Set when the window's drawables come back after it was hidden: the next frame renders
+    /// everything, since the picture its layers showed went with the drawables.
+    force_render_next_frame: bool,
     pub(crate) event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
@@ -1220,6 +1223,7 @@ impl MacWindow {
                 video_view: None,
                 background_live: None,
                 live_view: None,
+                force_render_next_frame: false,
                 background_corner_radius: 0.0,
                 background_blur_style: (BLURRED_VIEW_BLUR_RADIUS, false),
                 held_content_size: None,
@@ -3842,12 +3846,27 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         .contains(NSWindowOcclusionState::Visible)
     {
         lock.move_traffic_light();
+        // Stella: the drawables come back before the first frame is asked for.
+        if lock.renderer.restore_drawables() {
+            lock.force_render_next_frame = true;
+        }
+        crate::fast::composition::set_drawables_released(&mut lock, false);
+        if let Some(view) = lock.live_view {
+            unsafe { window_live::restore_drawables(view) };
+        }
         lock.start_display_link(&window_state);
     } else {
         lock.stop_display_link();
         // Ghostex: a window nobody can see keeps no window-sized path textures; the next
         // frame that draws a path allocates them again.
         lock.renderer.release_window_path_textures();
+        // Stella: nor window-sized drawables (base layer, composition surfaces, live
+        // backdrop); see `MetalRenderer::release_drawables`.
+        lock.renderer.release_drawables();
+        crate::fast::composition::set_drawables_released(&mut lock, true);
+        if let Some(view) = lock.live_view {
+            unsafe { window_live::release_drawables(view) };
+        }
     }
     drop(lock);
     // The only visibility source: AppKit posts this for covering, minimizing,
@@ -4247,10 +4266,12 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     if let Some(mut callback) = lock.request_frame_callback.take() {
         crate::fast::composition::set_presents_with_transaction(&mut lock, true);
         lock.stop_display_link();
+        let force_render = mem::take(&mut lock.force_render_next_frame);
         drop(lock);
         callback(RequestFrameOptions {
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
+            force_render,
             ..Default::default()
         });
 
@@ -4275,10 +4296,12 @@ extern "C" fn step(view: *mut c_void) {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let force_render = mem::take(&mut lock.force_render_next_frame);
         drop(lock);
         callback(RequestFrameOptions {
             signal_at,
             signal_source,
+            force_render,
             ..Default::default()
         });
         window_state.lock().request_frame_callback = Some(callback);
@@ -4299,11 +4322,13 @@ fn metal_frame(
         return;
     };
     lock.renderer.set_frame_drawable(Some(update.drawable()));
+    let force_render = mem::take(&mut lock.force_render_next_frame);
     drop(lock);
     metal_frames.begin_frame();
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
+        force_render,
         ..Default::default()
     });
     let mut lock = window_state.lock();

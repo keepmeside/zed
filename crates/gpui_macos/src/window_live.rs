@@ -263,6 +263,21 @@ fn same_rect(a: Option<NSRect>, b: Option<NSRect>) -> bool {
     }
 }
 
+/// Frees `view`'s drawables while its window cannot be seen (a 1×1 layer); the next draw of
+/// the view sizes the layer again.
+pub(crate) unsafe fn release_drawables(view: *mut AnyObject) {
+    VIEWS.with_borrow_mut(|views| {
+        if let Some(entry) = views.iter_mut().find(|entry| entry.view == view) {
+            entry.layer.setDrawableSize(NSSize::new(1.0, 1.0));
+        }
+    });
+}
+
+/// Draws `view` again at its full drawable size after [`release_drawables`].
+pub(crate) unsafe fn restore_drawables(view: *mut AnyObject) {
+    unsafe { draw(view) };
+}
+
 /// Re-reads whether every live view may move, after the charger was plugged in or out.
 pub(crate) fn refresh_all() {
     let views: Vec<*mut AnyObject> =
