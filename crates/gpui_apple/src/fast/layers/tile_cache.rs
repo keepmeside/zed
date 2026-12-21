@@ -343,6 +343,16 @@ impl TileCache {
         }
     }
 
+    /// The bytes of every texture the cache holds: its tiles' and its spare ones.
+    pub(crate) fn texture_bytes(&self) -> u64 {
+        self.tiles
+            .values()
+            .filter_map(|tile| tile.texture.as_ref())
+            .chain(self.pool.iter())
+            .map(|texture| tile_bytes(texture.size))
+            .sum()
+    }
+
     /// Releases every tile and texture, as when the drawable's size or scale
     /// changes, or the GPU fails.
     pub(crate) fn clear(&mut self) {

@@ -812,6 +812,16 @@ pub(crate) fn scale_factor_changed(
     }
 }
 
+/// Frees the GPU memory every GPUI surface's renderer keeps between frames; the bytes freed.
+pub(crate) fn release_gpu_memory(state: &mut MacWindowState) -> usize {
+    state
+        .fast_composition
+        .gpui_surfaces
+        .values_mut()
+        .map(|surface| surface.renderer.release_gpu_memory())
+        .sum()
+}
+
 /// Follows the window's new drawable size on every GPUI surface.
 pub(crate) fn drawable_size_changed(state: &mut MacWindowState, drawable_size: Size<DevicePixels>) {
     for surface in state.fast_composition.gpui_surfaces.values_mut() {

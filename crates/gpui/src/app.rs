@@ -1466,6 +1466,18 @@ impl App {
         self.refresh_windows();
     }
 
+    /// Frees the GPU memory every window's renderers keep between frames
+    /// ([`PlatformWindow::release_gpu_memory`]) and returns the bytes freed. Like
+    /// [`App::clear_sprite_atlases`], a window that is mid-update is skipped, so call this from
+    /// a task. Stella calls it on its idle memory trim and under memory pressure.
+    pub fn release_gpu_memory(&mut self) -> usize {
+        self.windows
+            .values()
+            .flatten()
+            .map(|window| window.platform_window.release_gpu_memory())
+            .sum()
+    }
+
     /// How many times the platform has delivered text to an input field
     /// ([`PlatformInputHandler::replace_text_in_range`] and
     /// [`PlatformInputHandler::replace_and_mark_text_in_range`]): text an

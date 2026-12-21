@@ -2438,6 +2438,12 @@ impl PlatformWindow for MacWindow {
         true
     }
 
+    fn release_gpu_memory(&self) -> usize {
+        let mut state = self.0.lock();
+        let base = state.renderer.release_gpu_memory();
+        base + crate::fast::composition::release_gpu_memory(&mut state)
+    }
+
     fn is_ordered_in(&self) -> bool {
         let state = self.0.lock();
         let window = state.native_window;

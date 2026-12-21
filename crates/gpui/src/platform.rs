@@ -1403,6 +1403,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_ordered_in(&self) -> bool {
         true
     }
+    /// Frees the GPU memory the window's renderers keep between frames (pooled buffers, cached
+    /// tiles, window-sized scratch textures) and returns the bytes freed; the next frame
+    /// allocates what it needs. See [`App::release_gpu_memory`].
+    fn release_gpu_memory(&self) -> usize {
+        0
+    }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 

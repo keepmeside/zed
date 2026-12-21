@@ -83,7 +83,7 @@ pub struct InstanceBufferPool {
 impl Default for InstanceBufferPool {
     fn default() -> Self {
         Self {
-            buffer_size: 2 * 1024 * 1024,
+            buffer_size: Self::default_size(),
             buffers: Vec::new(),
         }
     }
@@ -98,6 +98,11 @@ pub(crate) struct InstanceBuffer {
 unsafe impl Send for InstanceBuffer {}
 
 impl InstanceBufferPool {
+    /// The size the pool starts at; a frame that needs more grows it (`grow`).
+    pub const fn default_size() -> usize {
+        2 * 1024 * 1024
+    }
+
     pub(crate) fn reset(&mut self, buffer_size: usize) {
         self.buffer_size = buffer_size;
         self.buffers.clear();
@@ -570,6 +575,33 @@ impl MetalRenderer {
         }
         self.release_window_path_textures();
         crate::fast::layers::TileCache::clear(&mut self.fast_layers);
+    }
+
+    /// Stella: frees the GPU memory this renderer keeps between frames, for an app that gives
+    /// memory back when idle or under memory pressure: the pooled instance buffers (the pool
+    /// starts again at its default size, and a frame that needs more grows it as before), the
+    /// scroll layers' tiles, and the window-sized path textures. Returns the bytes freed. A
+    /// buffer still in flight is dropped when it comes back, being of another size, or kept
+    /// when it already has the default size.
+    pub fn release_gpu_memory(&mut self) -> usize {
+        let pool_bytes = {
+            let mut pool = self.instance_buffer_pool.lock();
+            let bytes = pool.buffers.len() * pool.buffer_size;
+            pool.reset(InstanceBufferPool::default_size());
+            bytes
+        };
+        let tile_bytes = self.fast_layers.texture_bytes() as usize;
+        crate::fast::layers::TileCache::clear(&mut self.fast_layers);
+        let path_bytes = [
+            &self.path_intermediate_texture,
+            &self.path_intermediate_msaa_texture,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|texture| texture.width() * texture.height() * 4 * texture.sampleCount().max(1))
+        .sum::<usize>();
+        self.release_window_path_textures();
+        pool_bytes + tile_bytes + path_bytes
     }
 
     /// Ghostex: frees the window-sized path textures (about 4 bytes per drawable pixel, ~28 MB
@@ -2667,6 +2699,36 @@ mod tests {
             renderer.update_path_intermediate_textures(initial_size)?;
             assert!(renderer.path_intermediate_texture.is_some());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn release_gpu_memory_empties_instance_pool() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        let eight_mib = 8 * 1024 * 1024;
+        {
+            let mut pool = renderer.instance_buffer_pool.lock();
+            pool.reset(eight_mib);
+            let buffers = (0..3)
+                .map(|_| pool.acquire(&renderer.device, renderer.is_unified_memory))
+                .collect::<Result<Vec<_>>>()?;
+            for buffer in buffers {
+                pool.release(buffer);
+            }
+            assert_eq!(pool.buffers.len(), 3);
+        }
+        let freed = renderer.release_gpu_memory();
+        assert!(freed >= 3 * eight_mib, "freed {freed}");
+        {
+            let pool = renderer.instance_buffer_pool.lock();
+            assert!(pool.buffers.is_empty());
+            assert_eq!(pool.buffer_size, InstanceBufferPool::default_size());
+        }
+        // Nothing left to free, and the next frame still draws (allocating as it needs).
+        assert_eq!(renderer.release_gpu_memory(), 0);
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
+        renderer.render_to_image(&Scene::default())?;
+        assert!(renderer.instance_buffer_pool.lock().buffers.len() <= 1);
         Ok(())
     }
 
