@@ -33,9 +33,13 @@ pub(crate) fn compile(scene: &mut Scene) {
         .filter(|frame| frame.tile_size != 0)
         .cloned()
         .collect();
+    // The operations keep naming animations by their place in this list, so
+    // every scene made of them has all of it and moves only its own sprites.
+    let animations = mem::take(&mut scene.animations);
     let new_scene = || {
         let mut scene = Scene::default();
         scene.layers.frames = layers.clone();
+        scene.animations = animations.clone();
         scene
     };
     let mut stack = vec![new_scene()];

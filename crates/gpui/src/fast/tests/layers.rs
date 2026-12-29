@@ -412,7 +412,7 @@ fn translation_moves_every_position_a_primitive_carries() {
     };
     let mono = MonochromeSprite {
         order: 0,
-        pad: 0,
+        animation: crate::SpriteAnimationId::NONE,
         bounds: sp(1., 2., 3., 4.),
         content_mask: mask,
         color: Hsla::red(),
@@ -1695,7 +1695,7 @@ mod footprints {
         // around its centre (475, 135): its corners reach x = 524.5.
         MonochromeSprite {
             order: 0,
-            pad: 0,
+            animation: crate::SpriteAnimationId::NONE,
             bounds: sp(440., 100., 70., 70.),
             content_mask: wide_mask(),
             color,

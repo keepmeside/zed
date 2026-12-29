@@ -92,6 +92,27 @@ pub struct LayerFrame {
 }
 
 impl LayerFrame {
+    /// The scene of a rounded clip group ([`crate::fast::rounded_clip_scene`]),
+    /// which is drawn with its parent and not rasterized into tiles.
+    pub(crate) fn rounded_group(&self) -> Option<&Scene> {
+        if self.tile_size != 0 {
+            return None;
+        }
+        self.content.scene()
+    }
+
+    /// [`Self::rounded_group`], to move what animates in it. Only the frame it
+    /// was made for holds such a scene.
+    pub(crate) fn rounded_group_mut(&mut self) -> Option<&mut Scene> {
+        if self.tile_size != 0 {
+            return None;
+        }
+        let [part] = Rc::get_mut(&mut self.content.parts)? else {
+            return None;
+        };
+        Rc::get_mut(&mut part.scene)
+    }
+
     /// The rectangle `tile` covers in content space.
     pub fn tile_bounds(&self, tile: TileCoord) -> Bounds<ScaledPixels> {
         let side = self.tile_size as f32;
