@@ -175,6 +175,13 @@ pub(crate) struct A11y {
     /// The focus id we most recently reported as having no accessibility node,
     /// used to log at most once per focus change rather than every frame.
     last_focus_without_node: Option<FocusId>,
+    /// How many retryable passes ([`crate::Window::transact`]) are under way.
+    open_passes: usize,
+    /// What the passes under way replaced in [`Self::focus_ids`] and
+    /// [`Self::node_bounds`], in order, to put back when one fails. An element is
+    /// registered there whether or not it gets a node, and may replace what an
+    /// element before the pass registered, so the nodes cannot tell what to undo.
+    replaced: Vec<Replaced>,
     /// Retains the last tree update (and, in debug builds, per-node provenance)
     /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
     pub(crate) debug: debug::A11yDebug,
@@ -200,6 +207,8 @@ impl A11y {
             action_listeners: FxHashMap::default(),
             window_title,
             last_focus_without_node: None,
+            open_passes: 0,
+            replaced: Vec::new(),
             debug: debug::A11yDebug::default(),
             #[cfg(debug_assertions)]
             view_type_names: FxHashMap::default(),
@@ -260,7 +269,59 @@ impl A11y {
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         crate::fast::a11y::A11yLog::focusable(&mut self.nodes.fast, node_id, focus_id);
-        self.focus_ids.insert(node_id, focus_id);
+        let before = self.focus_ids.insert(node_id, focus_id);
+        if self.open_passes > 0 {
+            self.replaced.push(Replaced::Focusable(node_id, before));
+        }
+    }
+
+    pub(crate) fn set_node_bounds(&mut self, node_id: NodeId, bounds: Bounds<Pixels>) {
+        let before = self.node_bounds.insert(node_id, bounds);
+        if self.open_passes > 0 {
+            self.replaced.push(Replaced::Bounds(node_id, before));
+        }
+    }
+
+    /// Starts a pass that may be done again, if the tree is being built. Every
+    /// checkpoint is handed to [`Self::end_pass`], the last one first.
+    pub(crate) fn checkpoint(&mut self) -> Option<A11yCheckpoint> {
+        if !self.is_active() {
+            return None;
+        }
+        self.open_passes += 1;
+        Some(A11yCheckpoint {
+            replaced: self.replaced.len(),
+            last_focus_without_node: self.last_focus_without_node,
+            nodes: self.nodes.all_nodes.len(),
+            open: self.nodes.ids_stack.len(),
+            children: self.nodes.current_children().len(),
+            focus: self.nodes.focus,
+            active_descendant: self.nodes.active_descendant,
+            log: self.nodes.fast.checkpoint(),
+        })
+    }
+
+    /// Ends the pass `checkpoint` started. One that failed is taken back: it is
+    /// about to be done again, and pushes the same nodes at other places.
+    pub(crate) fn end_pass(&mut self, checkpoint: A11yCheckpoint, failed: bool) {
+        self.open_passes = self.open_passes.saturating_sub(1);
+        if failed {
+            self.roll_back(checkpoint);
+        } else if self.open_passes == 0 {
+            self.replaced.clear();
+        }
+    }
+
+    fn roll_back(&mut self, checkpoint: A11yCheckpoint) {
+        while self.replaced.len() > checkpoint.replaced {
+            match self.replaced.pop() {
+                Some(Replaced::Focusable(id, before)) => restore(&mut self.focus_ids, id, before),
+                Some(Replaced::Bounds(id, before)) => restore(&mut self.node_bounds, id, before),
+                None => break,
+            }
+        }
+        self.last_focus_without_node = checkpoint.last_focus_without_node;
+        self.nodes.roll_back(checkpoint);
     }
 
     /// Report `node_id` as the currently-focused node, if it is present in the
@@ -315,6 +376,8 @@ impl A11y {
         crate::fast::a11y::begin_frame(self);
         self.focus_ids.clear();
         self.node_bounds.clear();
+        self.open_passes = 0;
+        self.replaced.clear();
         self.action_listeners.clear();
         self.nodes.begin_frame(self.window_title.as_ref());
     }
@@ -419,6 +482,32 @@ impl A11y {
             }
         }
     }
+}
+
+/// What a pass that may be done again replaced: the node, and what was there before.
+enum Replaced {
+    Focusable(NodeId, Option<FocusId>),
+    Bounds(NodeId, Option<Bounds<Pixels>>),
+}
+
+fn restore<T>(map: &mut FxHashMap<NodeId, T>, id: NodeId, before: Option<T>) {
+    match before {
+        Some(value) => map.insert(id, value),
+        None => map.remove(&id),
+    };
+}
+
+/// Where the tree stood when a pass that may be done again started. See
+/// [`A11y::checkpoint`].
+pub(crate) struct A11yCheckpoint {
+    replaced: usize,
+    last_focus_without_node: Option<FocusId>,
+    nodes: usize,
+    open: usize,
+    children: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+    log: crate::fast::a11y::LogCheckpoint,
 }
 
 /// See [`A11y::capture_start`].
@@ -623,6 +712,44 @@ impl A11yNodeBuilder {
         }
     }
 
+    /// Takes back every node pushed since `checkpoint`. A pass finishes each node
+    /// it pushes, so all of them are in `all_nodes`, and of the nodes open before it
+    /// only the innermost gained children.
+    fn roll_back(&mut self, checkpoint: A11yCheckpoint) {
+        debug_assert_eq!(
+            self.ids_stack.len(),
+            checkpoint.open,
+            "a pass left nodes open"
+        );
+        for id in self
+            .ids_stack
+            .drain(checkpoint.open.min(self.ids_stack.len())..)
+            .chain(
+                self.all_nodes
+                    .drain(checkpoint.nodes.min(self.all_nodes.len())..)
+                    .map(|(id, _)| id),
+            )
+        {
+            self.seen_ids.remove(&id);
+            #[cfg(debug_assertions)]
+            self.node_info.remove(&id);
+        }
+        self.nodes_stack.truncate(checkpoint.open);
+        if let Some(open) = self.nodes_stack.last_mut()
+            && open.children().len() > checkpoint.children
+        {
+            let children = open.children()[..checkpoint.children].to_vec();
+            if children.is_empty() {
+                open.clear_children();
+            } else {
+                open.set_children(children);
+            }
+        }
+        self.focus = checkpoint.focus;
+        self.active_descendant = checkpoint.active_descendant;
+        self.fast.roll_back(checkpoint.log);
+    }
+
     /// Push the root node to start a new frame.
     fn begin_frame(&mut self, window_title: Option<&SharedString>) {
         self.all_nodes.clear();
@@ -791,7 +918,7 @@ mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
     use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
-    use crate::FocusId;
+    use crate::{Bounds, FocusId, point, px, size};
     use accesskit::{NodeId, Role};
     use std::sync::{Arc, atomic::AtomicBool};
 
@@ -803,6 +930,43 @@ mod tests {
         let mut builder = A11yNodeBuilder::new();
         builder.begin_frame(None);
         builder
+    }
+
+    /// Registrations without a node, one of them replacing an earlier element's, in
+    /// a pass that failed around one that did not.
+    #[test]
+    fn a_failed_pass_puts_back_what_it_replaced() {
+        let mut a11y = new_a11y();
+        a11y.active_this_frame = true;
+        let (kept, dropped) = (NodeId(1), NodeId(2));
+        let mut ids = slotmap::SlotMap::<FocusId, ()>::with_key();
+        let (before, during) = (ids.insert(()), ids.insert(()));
+        let place = |x: f32| Bounds::new(point(px(x), px(0.)), size(px(1.), px(1.)));
+        a11y.set_focusable(kept, before);
+        a11y.set_node_bounds(kept, place(1.));
+
+        let outer = a11y.checkpoint().unwrap();
+        a11y.set_focusable(kept, during);
+        let inner = a11y.checkpoint().unwrap();
+        a11y.set_node_bounds(kept, place(2.));
+        a11y.set_node_bounds(kept, place(3.));
+        a11y.set_focusable(dropped, during);
+        assert!(a11y.nodes.push(dropped, test_node()));
+        a11y.set_focus(dropped);
+        a11y.nodes.pop();
+        a11y.end_pass(inner, false);
+        a11y.end_pass(outer, true);
+
+        assert_eq!(a11y.focus_ids.len(), 1);
+        assert_eq!(a11y.focus_ids[&kept], before);
+        assert_eq!(a11y.node_bounds.len(), 1);
+        assert_eq!(a11y.node_bounds[&kept], place(1.));
+        assert_eq!(a11y.nodes.focus, None);
+        assert!(!a11y.nodes.has_node(dropped));
+        assert!(a11y.nodes.current_children().is_empty());
+        assert!(a11y.replaced.len() == 0 && a11y.open_passes == 0);
+        // The same node can be pushed again.
+        assert!(a11y.nodes.push(dropped, test_node()));
     }
 
     fn new_a11y() -> A11y {

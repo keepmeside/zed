@@ -88,6 +88,13 @@ pub(crate) struct A11yLog {
     replay_open: Vec<bool>,
 }
 
+/// See [`A11yLog::checkpoint`].
+pub(crate) struct LogCheckpoint {
+    ops: usize,
+    replay_open: usize,
+    diverged: bool,
+}
+
 impl A11yLog {
     #[inline]
     pub(crate) fn push(log: &mut Self, id: NodeId) {
@@ -129,6 +136,22 @@ impl A11yLog {
         if log.recording {
             log.actions.push((node, action));
         }
+    }
+
+    /// Where the log stands as a pass that may be done again starts.
+    pub(crate) fn checkpoint(&self) -> LogCheckpoint {
+        LogCheckpoint {
+            ops: self.ops.len(),
+            replay_open: self.replay_open.len(),
+            diverged: self.diverged,
+        }
+    }
+
+    /// Forgets what was logged since `checkpoint`.
+    pub(crate) fn roll_back(&mut self, checkpoint: LogCheckpoint) {
+        self.ops.truncate(checkpoint.ops);
+        self.replay_open.truncate(checkpoint.replay_open);
+        self.diverged = checkpoint.diverged;
     }
 
     /// Ends the frame's log, which becomes the last frame's.
@@ -280,7 +303,7 @@ fn replay(window: &mut Window, source: &Source, delta: Point<Pixels>) {
                 if pushed {
                     if let Some(bounds) = source.bounds.get(&id) {
                         let bounds = Bounds::new(bounds.origin + delta, bounds.size);
-                        window.a11y.node_bounds.insert(id, bounds);
+                        window.a11y.set_node_bounds(id, bounds);
                     }
                     #[cfg(debug_assertions)]
                     if let Some(info) = source.info.get(&id) {

@@ -6,12 +6,13 @@
 //! random histories with [`a11y_snapshot`] and [`a11y_difference`]; the tests
 //! here pin down single cases.
 
-use std::fmt::Write as _;
+use std::{cell::Cell, fmt::Write as _, rc::Rc};
 
 use accesskit::{NodeId, Role};
 
 use crate::{
-    Context, Entity, FocusHandle, IntoElement, Render, TestAppContext, Window, div, prelude::*, px,
+    Context, Entity, FocusHandle, IntoElement, ListAlignment, ListState, Render, TestAppContext,
+    Window, canvas, div, list, prelude::*, px,
 };
 
 /// One node of a window's accessibility tree, named by where it is rather
@@ -450,4 +451,143 @@ fn scroll_page_frames(cx: &mut TestAppContext, placed: bool) -> u64 {
         }
     }
     composited
+}
+
+/// A page with a title over a list, one row of which asks to be scrolled into
+/// view while `asking`: the list then prepaints its rows twice in one frame. Two rows
+/// and a half fit, and the row asks for half a row below itself, so the list moves by one.
+struct AskingList {
+    state: ListState,
+    /// The row that holds the focus handle.
+    focusable: usize,
+    focus: FocusHandle,
+    asking: Rc<Cell<bool>>,
+}
+
+const ASKING_ROW: usize = 2;
+const ROW_HEIGHT: f32 = 20.;
+
+impl Render for AskingList {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (focusable, focus, asking) = (self.focusable, self.focus.clone(), self.asking.clone());
+        div()
+            .id("page")
+            .role(Role::Group)
+            .child(
+                div()
+                    .id("title")
+                    .role(Role::Heading)
+                    .aria_label("title")
+                    .h(px(10.)),
+            )
+            .child(
+                list(self.state.clone(), move |ix, _, _| {
+                    let asking = asking.clone();
+                    div()
+                        .id(("row", ix))
+                        .role(Role::ListItem)
+                        .aria_label(format!("row {ix}"))
+                        .when(ix == focusable, |this| this.track_focus(&focus))
+                        .h(px(ROW_HEIGHT))
+                        .w_full()
+                        .when(ix == ASKING_ROW, |this| {
+                            this.child(
+                                canvas(
+                                    move |bounds, window, _| {
+                                        if asking.get() {
+                                            let mut wanted = bounds;
+                                            wanted.size.height += px(ROW_HEIGHT / 2.);
+                                            window.request_autoscroll(wanted);
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .size_full(),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .h(px(2.5 * ROW_HEIGHT))
+                .w(px(100.)),
+            )
+    }
+}
+
+/// Draws the page at rest, then with its row asking, then once more, and
+/// returns what the tree held after each of the last two.
+fn trees_of_a_scrolling_frame(
+    cx: &mut TestAppContext,
+    focusable: usize,
+) -> [(String, Vec<A11yEntry>); 2] {
+    let asking = Rc::new(Cell::new(false));
+    let window = cx.add_window(|_, cx| AskingList {
+        state: ListState::new(20, ListAlignment::Top, px(0.)),
+        focusable,
+        focus: cx.focus_handle(),
+        asking: asking.clone(),
+    });
+    let mut draw = |ask: bool| {
+        asking.set(ask);
+        cx.update_window(window.into(), |view, window, cx| {
+            window.set_a11y_capture(true);
+            let view = view.downcast::<AskingList>().unwrap();
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let snapshot = a11y_snapshot(window);
+            let focusables = snapshot.1.iter().filter(|entry| entry.focusable).count();
+            assert_eq!(window.a11y.focus_ids.len(), focusables);
+            // Every node but the window's.
+            assert_eq!(window.a11y.node_bounds.len(), snapshot.1.len() - 1);
+            snapshot
+        })
+        .unwrap()
+    };
+    let before = draw(false);
+    assert_eq!(rows(&before), ["row 0", "row 1", "row 2"]);
+    let trees = [draw(true), draw(true)];
+    if let Some(difference) = a11y_difference(&trees[0], &trees[1], 0.001) {
+        panic!("the frame that scrolled differs from the one after it:\n{difference}");
+    }
+    trees
+}
+
+fn rows(tree: &(String, Vec<A11yEntry>)) -> Vec<String> {
+    let label = |entry: &A11yEntry| {
+        let at = entry.node.find("row ")?;
+        let digits = entry.node[at + 4..]
+            .chars()
+            .take_while(char::is_ascii_digit);
+        Some(format!("row {}", digits.collect::<String>()))
+    };
+    tree.1.iter().filter_map(label).collect()
+}
+
+#[crate::test]
+fn a_list_that_scrolls_to_a_row_reports_each_row_once(cx: &mut TestAppContext) {
+    let [scrolled, _] = trees_of_a_scrolling_frame(cx, ASKING_ROW);
+    assert_eq!(rows(&scrolled), ["row 1", "row 2", "row 3"]);
+    // The row that asked holds the focus, at its new place under the title.
+    assert_eq!(scrolled.0, "r.0.2");
+    let focused = scrolled.1.iter().find(|entry| entry.path == "r.0.2");
+    let bounds = focused.unwrap().click_bounds.unwrap();
+    assert_eq!(bounds.origin.y, px(10. + ROW_HEIGHT));
+}
+
+#[crate::test]
+fn a_failed_pass_leaves_no_focus_behind(cx: &mut TestAppContext) {
+    // The first row holds the focus and is scrolled out by the frame's second pass.
+    let [scrolled, _] = trees_of_a_scrolling_frame(cx, 0);
+    assert_eq!(rows(&scrolled), ["row 1", "row 2", "row 3"]);
+    assert_eq!(scrolled.0, "r");
+    assert!(scrolled.1.iter().all(|entry| !entry.focusable));
+}
+
+#[crate::test]
+fn a_pass_that_fails_inside_an_open_node_keeps_its_earlier_children(cx: &mut TestAppContext) {
+    let [scrolled, _] = trees_of_a_scrolling_frame(cx, ASKING_ROW);
+    let paths: Vec<&str> = scrolled.1.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(paths, ["r", "r.0", "r.0.0", "r.0.1", "r.0.2", "r.0.3"]);
+    assert!(scrolled.1[2].node.contains("title"));
 }
