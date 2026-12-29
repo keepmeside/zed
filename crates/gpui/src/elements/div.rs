@@ -760,6 +760,13 @@ impl Interactivity {
         self.tooltip_show_delay = Some(delay);
     }
 
+    /// Ghostex: a press on this element leaves its tooltip as it is, for a trigger whose press
+    /// does nothing (an info icon). Other triggers dismiss their tooltip on press.
+    /// The imperative API equivalent to [`StatefulInteractiveElement::tooltip_stays_on_press`].
+    pub fn tooltip_stays_on_press(&mut self) {
+        self.tooltip_stays_on_press = true;
+    }
+
     /// Block the mouse from all interactions with elements behind this element's hitbox. Typically
     /// `block_mouse_except_scroll` should be preferred.
     ///
@@ -1760,6 +1767,16 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self.interactivity().tooltip_show_delay(delay);
         self
     }
+
+    /// Ghostex: a press on this element leaves its tooltip as it is (an info icon, whose press
+    /// does nothing). The fluent API equivalent to [`Interactivity::tooltip_stays_on_press`].
+    fn tooltip_stays_on_press(mut self) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().tooltip_stays_on_press();
+        self
+    }
 }
 
 pub(crate) type MouseDownListener =
@@ -2258,6 +2275,7 @@ pub struct Interactivity {
     pub(crate) hover_listener_mode: HoverListenerMode,
     pub(crate) tooltip_builder: crate::fast::interactivity::Rare<TooltipBuilder>,
     pub(crate) tooltip_show_delay: Option<Duration>,
+    pub(crate) tooltip_stays_on_press: bool,
     pub(crate) window_control: Option<WindowControlArea>,
     pub(crate) hitbox_behavior: HitboxBehavior,
     pub(crate) tab_index: Option<isize>,
@@ -3299,19 +3317,22 @@ impl Interactivity {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                 });
                 // Use bounds instead of testing hitbox since this is called during prepaint.
+                // A trigger whose tooltip stays on press counts as hovered while it is held.
+                let stays_on_press = self.tooltip_stays_on_press;
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let source_bounds = hitbox.bounds;
                     move |window: &Window| {
                         !window.last_input_was_keyboard()
-                            && pending_mouse_down.borrow().is_none()
+                            && (stays_on_press || pending_mouse_down.borrow().is_none())
                             && source_bounds.contains(&window.mouse_position())
                     }
                 });
                 let check_is_hovered = Rc::new({
                     let hitbox = hitbox.clone();
                     move |window: &Window| {
-                        pending_mouse_down.borrow().is_none() && hitbox.is_hovered(window)
+                        (stays_on_press || pending_mouse_down.borrow().is_none())
+                            && hitbox.is_hovered(window)
                     }
                 });
                 register_tooltip_mouse_handlers(
@@ -3322,6 +3343,7 @@ impl Interactivity {
                     check_is_hovered_during_prepaint,
                     long_press_tooltip_active,
                     self.tooltip_show_delay,
+                    stays_on_press,
                     window,
                 );
             }
@@ -3823,6 +3845,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
     long_press_tooltip_active: Rc<Cell<bool>>,
     show_delay: Option<Duration>,
+    stays_on_press: bool,
     window: &mut Window,
 ) {
     let current_view = window.current_view();
@@ -3852,8 +3875,12 @@ pub(crate) fn register_tooltip_mouse_handlers(
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
         let check_is_hovered = check_is_hovered.clone();
-        move |_: &MouseDownEvent, phase, window: &mut Window, _cx| {
+        move |event: &MouseDownEvent, phase, window: &mut Window, _cx| {
             if tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
+                return;
+            }
+            // A right press may open a menu, which a tooltip must not cover.
+            if stays_on_press && event.button != MouseButton::Right && check_is_hovered(window) {
                 return;
             }
             // The capture phase runs even when the trigger's own handler stops the press from
@@ -5129,6 +5156,7 @@ mod tests {
     struct TooltipOwner {
         captured_active_tooltip: CapturedActiveTooltip,
         show_delay_override: Option<Duration>,
+        stays_on_press: bool,
     }
 
     impl Render for TooltipOwner {
@@ -5144,7 +5172,8 @@ mod tests {
                             .tooltip(|_, cx| cx.new(|_| TestTooltipView).into())
                             .when_some(self.show_delay_override, |this, delay| {
                                 this.tooltip_show_delay(delay)
-                            }),
+                            })
+                            .when(self.stays_on_press, |this| this.tooltip_stays_on_press()),
                     )
                     .into_any_element(),
                 captured_active_tooltip: self.captured_active_tooltip.clone(),
@@ -5192,7 +5221,8 @@ mod tests {
 
     #[test]
     fn long_press_shows_tooltip_until_touch_ends() {
-        let (mut test_app, any_window, captured_active_tooltip) = create_tooltip_owner_test(None);
+        let (mut test_app, any_window, captured_active_tooltip) =
+            create_tooltip_owner_test(None, false);
         let active_tooltip = captured_active_tooltip
             .borrow()
             .clone()
@@ -5278,8 +5308,19 @@ mod tests {
         crate::AnyWindowHandle,
         CapturedActiveTooltip,
     ) {
+        setup_tooltip_owner_test_with(show_delay_override, false)
+    }
+
+    fn setup_tooltip_owner_test_with(
+        show_delay_override: Option<Duration>,
+        stays_on_press: bool,
+    ) -> (
+        TestAppContext,
+        crate::AnyWindowHandle,
+        CapturedActiveTooltip,
+    ) {
         let (mut test_app, any_window, captured_active_tooltip) =
-            create_tooltip_owner_test(show_delay_override);
+            create_tooltip_owner_test(show_delay_override, stays_on_press);
 
         test_app
             .update_window(any_window, |_, window, cx| {
@@ -5306,6 +5347,7 @@ mod tests {
 
     fn create_tooltip_owner_test(
         show_delay_override: Option<Duration>,
+        stays_on_press: bool,
     ) -> (
         TestAppContext,
         crate::AnyWindowHandle,
@@ -5318,6 +5360,7 @@ mod tests {
             move |_, _| TooltipOwner {
                 captured_active_tooltip,
                 show_delay_override,
+                stays_on_press,
             }
         });
         let any_window = window.into();
@@ -5442,6 +5485,78 @@ mod tests {
             .unwrap();
 
         assert!(active_tooltip.borrow().is_none());
+    }
+
+    /// Whether a tooltip on show is still on show after a press on its trigger, after
+    /// the release, and after the pointer left.
+    fn tooltip_after_a_click(stays_on_press: bool, button: MouseButton) -> [bool; 3] {
+        let (mut test_app, any_window, captured_active_tooltip) =
+            setup_tooltip_owner_test_with(None, stays_on_press);
+        let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
+        let active_tooltip = weak_active_tooltip.upgrade().unwrap();
+        test_app
+            .dispatcher
+            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.run_until_parked();
+        let visible = || {
+            matches!(
+                active_tooltip.borrow().as_ref(),
+                Some(ActiveTooltip::Visible { .. })
+            )
+        };
+        assert!(visible());
+
+        let position = point(px(10.), px(10.));
+        let inputs = [
+            MouseDownEvent {
+                button,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            MouseUpEvent {
+                button,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+            }
+            .to_platform_input(),
+            MouseMoveEvent {
+                position: point(px(75.), px(75.)),
+                modifiers: Default::default(),
+                pressed_button: None,
+            }
+            .to_platform_input(),
+        ];
+        inputs.map(|input| {
+            test_app
+                .update_window(any_window, |_, window, cx| {
+                    window.dispatch_event(input, cx);
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+            visible()
+        })
+    }
+
+    #[test]
+    fn a_tooltip_that_stays_on_press_survives_a_click() {
+        let after = tooltip_after_a_click(true, MouseButton::Left);
+        assert_eq!(after, [true, true, false]);
+    }
+
+    #[test]
+    fn a_tooltip_that_stays_on_press_closes_on_a_right_press() {
+        let after = tooltip_after_a_click(true, MouseButton::Right);
+        assert_eq!(after, [false, false, false]);
+    }
+
+    #[test]
+    fn any_other_tooltip_still_closes_on_a_click() {
+        let after = tooltip_after_a_click(false, MouseButton::Left);
+        assert_eq!(after, [false, false, false]);
     }
 
     struct MouseDownOutOwner {
