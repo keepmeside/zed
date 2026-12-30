@@ -701,6 +701,13 @@ mod tests {
         test_window.simulate_frame_request(RequestFrameOptions::default());
         assert_eq!(test_window.animation_pace(), Some(interval));
 
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.animation_pace(),
+            Some(interval),
+            "an update that comes too early must not bring back the full speed"
+        );
+
         // Anything else to draw is asked for at full speed, then the pace returns.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         assert_eq!(test_window.animation_pace(), None);

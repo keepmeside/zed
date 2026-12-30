@@ -1411,11 +1411,13 @@ pub(crate) struct InputRateTracker {
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
 
 /// How early a frame that only advances scene animations may be. The platform
-/// may request these one interval apart, so skipping one that is slightly early
-/// would hold the animation still for a second interval. An early frame does
-/// not move the deadlines after it.
+/// may request these one interval apart, in step with its display rather than
+/// with the last frame, so skipping an early one would hold the animation still
+/// for a second interval. An early frame does not move the deadlines after it,
+/// so the rate stays the same. The limit lies clear of half an interval, where
+/// a 60 Hz refresh falls: jitter would let some of those through and not others.
 fn animation_frame_tolerance(interval: Duration) -> Duration {
-    (interval / 8).max(FRAME_INTERVAL_TOLERANCE)
+    (interval * 5 / 8).max(FRAME_INTERVAL_TOLERANCE)
 }
 
 /// Keeps throttled frames on a stable cadence despite callback delivery jitter.
@@ -2061,9 +2063,18 @@ impl Window {
                     // Don't lose a pending forced render to throttling.
                     deferred_force_render |= force_render;
                     // Deferred by throttling: ask demand-driven platforms to retry.
-                    handle
+                    // Asking for the next refresh would undo the pace of an
+                    // animation, and its next frame would then be early again.
+                    let paced_by_platform = handle
                         .update(&mut cx, |_, window, _| {
-                            window.platform_window.schedule_frame();
+                            let paced = animation_frame_interval.is_some()
+                                && window.platform_window.schedule_animation_frame(
+                                    min_frame_interval.unwrap_or_default(),
+                                );
+                            if !paced {
+                                window.platform_window.schedule_frame();
+                            }
+                            paced
                         })
                         .with_context(|| {
                             format!(
@@ -2071,10 +2082,13 @@ impl Window {
                                 handle.window_id()
                             )
                         })
-                        .log_err();
+                        .log_err()
+                        .unwrap_or(false);
                     // The demand is still unserved; platforms that stop
                     // requesting frames for idle windows need a wakeup to retry.
-                    invalidator.wake_platform();
+                    if !paced_by_platform {
+                        invalidator.wake_platform();
+                    }
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_frame_skipped(
                         window_id,
@@ -9520,10 +9534,33 @@ mod tests {
             let now = start + interval * update - Duration::from_micros(early);
             assert!(!pacer.should_defer(now, Some(interval), tolerance));
         }
-        // At 60 and 120 Hz the update before the deadline still waits.
-        for refresh in [16_667, 8_333] {
-            let now = start + interval * 4 - Duration::from_micros(refresh);
-            assert!(pacer.should_defer(now, Some(interval), tolerance));
+    }
+
+    #[test]
+    fn a_tolerant_animation_keeps_its_rate_when_every_refresh_asks() {
+        let interval = Duration::from_micros(33_333);
+        let tolerance = super::animation_frame_tolerance(interval);
+        for refreshes_per_second in [60_u32, 75, 90, 120, 144, 240] {
+            let start = super::Instant::now();
+            let mut pacer = super::FramePacer::default();
+            let frames = (0..refreshes_per_second * 10)
+                .map(|refresh| start + Duration::from_secs(1) * refresh / refreshes_per_second)
+                .filter(|now| !pacer.should_defer(*now, Some(interval), tolerance))
+                .collect::<Vec<_>>();
+            assert!(
+                (299..=302).contains(&frames.len()),
+                "{} frames in 10 s at {refreshes_per_second} Hz",
+                frames.len()
+            );
+            // No gap is longer than the interval and the refresh it ends on.
+            let refresh = Duration::from_secs(1) / refreshes_per_second;
+            for pair in frames.windows(2).skip(1) {
+                assert!(
+                    pair[1] - pair[0] < interval + refresh,
+                    "a gap of {:?} at {refreshes_per_second} Hz",
+                    pair[1] - pair[0]
+                );
+            }
         }
     }
 
