@@ -2497,6 +2497,14 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn schedule_animation_frame(&self, interval: Duration) -> bool {
+        let Some(metal_frames) = &self.2 else {
+            return false;
+        };
+        metal_frames.wake_for_animation(interval);
+        true
+    }
+
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         let metal_frames = Rc::downgrade(self.2.as_ref()?);
         Some(Rc::new(move || {

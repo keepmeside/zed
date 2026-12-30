@@ -16,6 +16,7 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     sync::{self, Arc},
+    time::Duration,
 };
 
 pub(crate) struct TestWindowState {
@@ -51,6 +52,8 @@ pub(crate) struct TestWindowState {
     appearance_change_callback: Option<Box<dyn FnMut()>>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     frame_wake_count: Rc<Cell<usize>>,
+    paces_animations: bool,
+    animation_pace: Rc<Cell<Option<Duration>>>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
     input_handler: Option<PlatformInputHandler>,
@@ -127,6 +130,8 @@ impl TestWindow {
             appearance_change_callback: None,
             request_frame_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
+            paces_animations: false,
+            animation_pace: Rc::new(Cell::new(None)),
             frame_scheduled: false,
             frame_callback_pending: false,
             input_handler: None,
@@ -283,6 +288,18 @@ impl TestWindow {
         drop(lock);
         callback();
         self.0.lock().appearance_change_callback = Some(callback);
+    }
+
+    /// Makes this window pace scene animations, as a macOS window does.
+    #[cfg(test)]
+    pub(crate) fn pace_animations(&self) {
+        self.0.lock().paces_animations = true;
+    }
+
+    /// The pace the last frame demand asked for, `None` for every refresh.
+    #[cfg(test)]
+    pub(crate) fn animation_pace(&self) -> Option<Duration> {
+        self.0.lock().animation_pace.get()
     }
 
     /// Returns how many times this window's frame waker has been invoked.
@@ -501,10 +518,12 @@ impl PlatformWindow for TestWindow {
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         // Tests can inspect wakes without delivering a frame synchronously.
         let frame_wake_count = self.0.lock().frame_wake_count.clone();
+        let animation_pace = self.0.lock().animation_pace.clone();
         #[cfg(feature = "bench-support")]
         let window = Rc::downgrade(&self.0);
         Some(Rc::new(move || {
             frame_wake_count.set(frame_wake_count.get() + 1);
+            animation_pace.set(None);
             #[cfg(feature = "bench-support")]
             if let Some(window) = window.upgrade() {
                 TestWindow(window).schedule_frame();
@@ -516,8 +535,18 @@ impl PlatformWindow for TestWindow {
         self.0.lock().request_frame_callback = Some(callback);
     }
 
+    fn schedule_animation_frame(&self, interval: Duration) -> bool {
+        let paces_animations = self.0.lock().paces_animations;
+        if paces_animations {
+            self.schedule_frame();
+            self.0.lock().animation_pace.set(Some(interval));
+        }
+        paces_animations
+    }
+
     fn schedule_frame(&self) {
         let mut state = self.0.lock();
+        state.animation_pace.set(None);
         if !state.frame_callback_pending {
             state.frame_scheduled = true;
         }

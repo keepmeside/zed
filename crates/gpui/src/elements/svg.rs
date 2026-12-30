@@ -603,9 +603,10 @@ mod tests {
     };
 
     use crate::{
-        AnyView, AppContext as _, Context, Easing, Entity, IntoElement, Render, Scene,
-        SpriteAnimationId, StyleRefinement, Styled, TestAppContext, TimedTransformation,
-        Transformation, VisualTestContext, Window, div, prelude::*, px, red, size, svg,
+        AnyView, AppContext as _, Context, Easing, Entity, IntoElement, Render,
+        RequestFrameOptions, Scene, SpriteAnimationId, StyleRefinement, Styled, TestAppContext,
+        TimedTransformation, Transformation, VisualTestContext, Window, div, prelude::*, px, red,
+        size, svg,
     };
 
     const SQUARE_SVG: &[u8] =
@@ -678,6 +679,48 @@ mod tests {
             })
         };
         (pose_after, renders)
+    }
+
+    /// A display link that ran at full speed for an animation limited to 30
+    /// frames per second woke the main thread twice for every frame it drew.
+    #[crate::test]
+    fn test_the_platform_paces_a_window_that_only_animates(cx: &mut TestAppContext) {
+        let interval = Duration::from_secs_f64(1.0 / 30.0);
+        let transformation =
+            TimedTransformation::rotation(Duration::from_secs(1), Transformation::default())
+                .with_max_fps(30.0);
+        let window = cx.add_window(|_, _| AnimatedSvgView {
+            transformation,
+            renders: Rc::new(Cell::new(0)),
+        });
+        let test_window = cx.test_window(window.into());
+        test_window.simulate_active_status_change(true);
+        test_window.pace_animations();
+        cx.run_until_parked();
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.animation_pace(), Some(interval));
+
+        // Anything else to draw is asked for at full speed, then the pace returns.
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        assert_eq!(test_window.animation_pace(), None);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.animation_pace(), Some(interval));
+
+        window
+            .update(cx, |_, window, _| {
+                window.on_next_frame(|window, _| window.on_next_frame(|_, _| {}))
+            })
+            .unwrap();
+        assert_eq!(test_window.animation_pace(), None);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.animation_pace(),
+            None,
+            "a callback that waits for the next frame must not wait for the animation's"
+        );
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.animation_pace(), Some(interval));
     }
 
     #[crate::test]

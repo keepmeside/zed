@@ -1397,6 +1397,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         false
     }
     fn schedule_frame(&self) {}
+    /// Like [`Self::schedule_frame`], for a window that needs nothing but one
+    /// frame per `interval` for its scene animations. Any later frame demand
+    /// goes through `schedule_frame` or the frame waker and must end this pace.
+    /// Returns whether the platform can request frames at that pace.
+    fn schedule_animation_frame(&self, _interval: Duration) -> bool {
+        false
+    }
     /// Whether the window is in the window list: shown (even if covered or on another Space),
     /// minimized, or hidden with its app. A window that is ordered out (closed to the user but
     /// kept, or never shown) is not, and draws no frames until it is shown again.

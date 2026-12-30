@@ -5,8 +5,10 @@ use objc2::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{
-    CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalLayer,
+    CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
+    CAMetalLayer,
 };
+use std::{cell::Cell, time::Duration};
 
 struct MetalDisplayLinkDelegateIvars {
     callback: Box<dyn Fn(&CAMetalDisplayLinkUpdate)>,
@@ -51,6 +53,8 @@ impl MetalDisplayLinkDelegate {
 /// This wrapper uses the main run loop because GPUI renders on the foreground thread.
 pub struct MetalFrameSource {
     link: Retained<CAMetalDisplayLink>,
+    /// The requested time between updates; `None` follows the display.
+    frame_interval: Cell<Option<Duration>>,
     // The link holds its delegate weakly.
     _delegate: Retained<MetalDisplayLinkDelegate>,
     _main_thread: MainThreadMarker,
@@ -82,6 +86,7 @@ impl MetalFrameSource {
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
         Some(Self {
             link,
+            frame_interval: Cell::new(None),
             _delegate: delegate,
             _main_thread: main_thread,
         })
@@ -90,6 +95,18 @@ impl MetalFrameSource {
     /// A paused link delivers no updates and acquires no drawables.
     pub fn set_paused(&self, paused: bool) {
         self.link.setPaused(paused);
+    }
+
+    /// Asks for one update per `interval`, or with `None` for as many as the
+    /// display and system power policy allow.
+    pub fn set_frame_interval(&self, interval: Option<Duration>) {
+        if self.frame_interval.replace(interval) == interval {
+            return;
+        }
+        // Zeros are `CAFrameRateRangeDefault`.
+        let rate = interval.map_or(0., |interval| interval.as_secs_f32().recip());
+        self.link
+            .setPreferredFrameRateRange(CAFrameRateRange::new(rate, rate, rate));
     }
 }
 

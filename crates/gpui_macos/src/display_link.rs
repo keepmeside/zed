@@ -318,11 +318,23 @@ impl MetalFrames {
     }
 
     pub fn wake(&self) {
+        self.wake_every(None);
+    }
+
+    /// Like [`Self::wake`], for a window that needs nothing but one frame per
+    /// `interval`. An update that comes too early for a frame still wakes the
+    /// main thread and takes a drawable. The next `wake` lifts the limit.
+    pub fn wake_for_animation(&self, interval: Duration) {
+        self.wake_every(Some(interval));
+    }
+
+    fn wake_every(&self, interval: Option<Duration>) {
         self.woken.set(true);
-        // A source being replaced starts unpaused, so skipping it is safe.
+        // A source being replaced starts unpaused and unlimited, so skipping it is safe.
         if let Ok(source) = self.source.try_borrow()
             && let Some(source) = source.as_ref()
         {
+            source.set_frame_interval(interval);
             source.set_paused(false);
         }
     }

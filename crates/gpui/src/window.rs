@@ -1410,6 +1410,14 @@ pub(crate) struct InputRateTracker {
 
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
 
+/// How early a frame that only advances scene animations may be. The platform
+/// may request these one interval apart, so skipping one that is slightly early
+/// would hold the animation still for a second interval. An early frame does
+/// not move the deadlines after it.
+fn animation_frame_tolerance(interval: Duration) -> Duration {
+    (interval / 8).max(FRAME_INTERVAL_TOLERANCE)
+}
+
 /// Keeps throttled frames on a stable cadence despite callback delivery jitter.
 #[derive(Default)]
 struct FramePacer {
@@ -1417,12 +1425,17 @@ struct FramePacer {
 }
 
 impl FramePacer {
-    fn should_defer(&mut self, now: Instant, minimum_interval: Option<Duration>) -> bool {
+    fn should_defer(
+        &mut self,
+        now: Instant,
+        minimum_interval: Option<Duration>,
+        tolerance: Duration,
+    ) -> bool {
         if let Some(interval) = minimum_interval
             && let Some(last_frame) = self.last_frame
         {
             let deadline = last_frame + interval;
-            if now + FRAME_INTERVAL_TOLERANCE < deadline {
+            if now + tolerance < deadline {
                 return true;
             }
             // Correct small dispatch delays without shifting subsequent deadlines,
@@ -2035,11 +2048,16 @@ impl Window {
                     .get()
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
                 let min_frame_interval = min_frame_interval.max(animation_frame_interval);
+                let tolerance = match (animation_frame_interval, min_frame_interval) {
+                    (Some(_), Some(interval)) => animation_frame_tolerance(interval),
+                    _ => FRAME_INTERVAL_TOLERANCE,
+                };
 
                 let now = Instant::now();
                 // Idle display-link ticks must neither consume a frame slot nor
                 // wake a demand-driven frame source.
-                if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
+                if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval, tolerance)
+                {
                     // Don't lose a pending forced render to throttling.
                     deferred_force_render |= force_render;
                     // Deferred by throttling: ask demand-driven platforms to retry.
@@ -2137,6 +2155,43 @@ impl Window {
                             format!("presenting frame for window {:?}", handle.window_id())
                         })
                         .log_err();
+                }
+
+                // With nothing but scene animations left to draw, the platform can
+                // pace the requests itself instead of having early ones deferred.
+                let paced_by_platform = !high_rate_input
+                    && handle
+                        .update(&mut cx, |_, window, _| {
+                            !window.invalidator.is_dirty()
+                                && window.next_frame_callbacks.borrow().is_empty()
+                                && window
+                                    .scene_animation_interval
+                                    .get()
+                                    .filter(|interval| !interval.is_zero())
+                                    .is_some_and(|interval| {
+                                        window.platform_window.schedule_animation_frame(
+                                            interval.max(min_frame_interval.unwrap_or_default()),
+                                        )
+                                    })
+                        })
+                        .with_context(|| {
+                            format!(
+                                "scheduling animation frame for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err()
+                        .unwrap_or(false);
+                if paced_by_platform {
+                    #[cfg(feature = "profiler")]
+                    if !should_draw {
+                        profiler::journal::record_frame_skipped(
+                            window_id,
+                            Instant::now(),
+                            profiler::journal::FrameSkipReason::NoRenderNeeded,
+                        );
+                    }
+                    return;
                 }
 
                 handle
@@ -9441,9 +9496,34 @@ mod tests {
             (Duration::from_micros(33_332), Duration::from_micros(33_333)),
         ] {
             let mut pacer = super::FramePacer::default();
-            assert!(!pacer.should_defer(start, Some(interval)));
-            assert!(pacer.should_defer(start + elapsed / 2, Some(interval)));
-            assert!(!pacer.should_defer(start + elapsed, Some(interval)));
+            assert!(!pacer.should_defer(start, Some(interval), super::FRAME_INTERVAL_TOLERANCE));
+            assert!(pacer.should_defer(
+                start + elapsed / 2,
+                Some(interval),
+                super::FRAME_INTERVAL_TOLERANCE
+            ));
+            assert!(!pacer.should_defer(
+                start + elapsed,
+                Some(interval),
+                super::FRAME_INTERVAL_TOLERANCE
+            ));
+        }
+    }
+
+    #[test]
+    fn a_paced_animation_keeps_updates_that_are_slightly_early() {
+        let start = super::Instant::now();
+        let interval = Duration::from_micros(33_333);
+        let tolerance = super::animation_frame_tolerance(interval);
+        let mut pacer = super::FramePacer::default();
+        for (update, early) in [(0, 0), (1, 3_000), (2, 0), (3, 4_000)] {
+            let now = start + interval * update - Duration::from_micros(early);
+            assert!(!pacer.should_defer(now, Some(interval), tolerance));
+        }
+        // At 60 and 120 Hz the update before the deadline still waits.
+        for refresh in [16_667, 8_333] {
+            let now = start + interval * 4 - Duration::from_micros(refresh);
+            assert!(pacer.should_defer(now, Some(interval), tolerance));
         }
     }
 
@@ -9452,21 +9532,45 @@ mod tests {
         let start = super::Instant::now();
         let interval = Duration::from_micros(33_333);
         let mut pacer = super::FramePacer::default();
-        assert!(!pacer.should_defer(start, Some(interval)));
+        assert!(!pacer.should_defer(start, Some(interval), super::FRAME_INTERVAL_TOLERANCE));
         let delayed_frame = start + interval + Duration::from_millis(5);
-        assert!(!pacer.should_defer(delayed_frame, Some(interval)));
-        assert!(pacer.should_defer(start + interval + interval / 2, Some(interval)));
-        assert!(!pacer.should_defer(start + interval * 2, Some(interval)));
+        assert!(!pacer.should_defer(
+            delayed_frame,
+            Some(interval),
+            super::FRAME_INTERVAL_TOLERANCE
+        ));
+        assert!(pacer.should_defer(
+            start + interval + interval / 2,
+            Some(interval),
+            super::FRAME_INTERVAL_TOLERANCE
+        ));
+        assert!(!pacer.should_defer(
+            start + interval * 2,
+            Some(interval),
+            super::FRAME_INTERVAL_TOLERANCE
+        ));
 
         // Even a stall just short of another full interval must not cause a burst.
         let after_stall = start + interval * 4 - Duration::from_millis(1);
-        assert!(!pacer.should_defer(after_stall, Some(interval)));
-        assert!(pacer.should_defer(after_stall + interval / 2, Some(interval)));
-        assert!(!pacer.should_defer(after_stall + interval, Some(interval)));
+        assert!(!pacer.should_defer(after_stall, Some(interval), super::FRAME_INTERVAL_TOLERANCE));
+        assert!(pacer.should_defer(
+            after_stall + interval / 2,
+            Some(interval),
+            super::FRAME_INTERVAL_TOLERANCE
+        ));
+        assert!(!pacer.should_defer(
+            after_stall + interval,
+            Some(interval),
+            super::FRAME_INTERVAL_TOLERANCE
+        ));
         // Mandatory presentation bypasses the limit and establishes a fresh cadence.
         let mandatory_frame = after_stall + interval + Duration::from_millis(2);
-        assert!(!pacer.should_defer(mandatory_frame, None));
-        assert!(pacer.should_defer(mandatory_frame + interval / 2, Some(interval)));
+        assert!(!pacer.should_defer(mandatory_frame, None, super::FRAME_INTERVAL_TOLERANCE));
+        assert!(pacer.should_defer(
+            mandatory_frame + interval / 2,
+            Some(interval),
+            super::FRAME_INTERVAL_TOLERANCE
+        ));
     }
 
     #[test]
