@@ -180,8 +180,8 @@ impl Element for Svg {
                 let transformation = pose
                     .map(|pose| pose.into_matrix(center, scale_factor))
                     .unwrap_or_default();
-                // The scene applies an animated sprite's alpha before each present,
-                // on top of the color it is inserted with.
+                // The scene applies an animated sprite's alpha itself, on top of the
+                // color it is inserted with.
                 let alpha = match animation {
                     Some(_) => 1.,
                     None => pose.map_or(1., |pose| pose.alpha_factor()),
@@ -408,7 +408,7 @@ impl Easing {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimedTransformation {
     period: Duration,
-    from: Transformation,
+    pub(crate) from: Transformation,
     to: Transformation,
     scale_easing: Easing,
     translation_easing: Easing,
@@ -595,6 +595,12 @@ impl Asset for SvgAsset {
 #[cfg(test)]
 mod tests {
     use std::{cell::Cell, f32::consts::FRAC_PI_2, rc::Rc, time::Duration};
+
+    #[cfg(target_os = "macos")]
+    use {
+        crate::{Bounds, ContentMask, ScaledPixels, ShaderEffect},
+        std::sync::Arc,
+    };
 
     use crate::{
         AnyView, AppContext as _, Context, Easing, Entity, IntoElement, Render, Scene,
@@ -895,6 +901,49 @@ mod tests {
             for alpha in animated_alphas(&window.rendered_frame.scene) {
                 assert!((alpha - 0.5).abs() < 1e-3);
             }
+        });
+    }
+
+    /// A shader effect draws its content once, so an animated sprite inside it
+    /// is never advanced and must show its starting pose, alpha included.
+    #[cfg(target_os = "macos")]
+    #[crate::test]
+    fn test_a_sprite_inside_a_shader_effect_keeps_its_starting_alpha(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| AnimatedSvgView {
+            transformation: TimedTransformation::new(Duration::from_secs(1))
+                .from(Transformation::alpha(0.25))
+                .to(Transformation::alpha(1.)),
+            renders: Rc::default(),
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.update(|window, cx| {
+            window.advance_scene_animations(cx);
+            let painted = &window.rendered_frame.scene;
+            let mut scene = Scene::default();
+            scene.push_effect(
+                ShaderEffect {
+                    id: 0,
+                    shaders: Arc::from([Arc::from("")]),
+                    uniforms: Arc::from([]),
+                },
+                Bounds::new(
+                    Default::default(),
+                    size(ScaledPixels(64.), ScaledPixels(64.)),
+                ),
+                ContentMask {
+                    bounds: Bounds::new(
+                        Default::default(),
+                        size(ScaledPixels(64.), ScaledPixels(64.)),
+                    ),
+                },
+            );
+            scene.replay(0..painted.len(), painted);
+            scene.pop_effect();
+            scene.finish();
+            scene.advance_animations(Duration::from_millis(500));
+            assert_eq!(scene.animation_frame_interval(), None);
+            assert_eq!(animated_alphas(&scene.effects[0].scene), [0.25]);
         });
     }
 

@@ -102,8 +102,23 @@ impl Scene {
         mut sprite: MonochromeSprite,
         mut animation: SpriteAnimation,
     ) {
-        sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
+        // Sprites that are never advanced, such as those inside a shader
+        // effect, stay as they are painted here: at the starting alpha.
+        sprite.color = sprite
+            .color
+            .opacity(animation.transformation.from.alpha_factor());
+        self.insert_painted_sprite(sprite, animation);
+    }
+
+    /// Inserts a sprite whose color already has the starting alpha of
+    /// `animation`, which knows the color without it.
+    fn insert_painted_sprite(
+        &mut self,
+        mut sprite: MonochromeSprite,
+        mut animation: SpriteAnimation,
+    ) {
+        sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.sprite_index = usize::MAX;
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
@@ -329,7 +344,7 @@ impl Scene {
                         && let Some(animation) =
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
-                        self.insert_animated_sprite(*sprite, *animation);
+                        self.insert_painted_sprite(*sprite, *animation);
                     } else {
                         self.insert_primitive(primitive.clone());
                     }
