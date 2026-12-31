@@ -19,8 +19,8 @@
 //! if it had been rasterized alone into the cleared texture, so the image is
 //! the same as upstream's.
 //!
-//! When all of a frame's paths share one group, the texture still holds them in
-//! the next frame. A frame with equal paths, such as one that only animates a
+//! When all of a frame's paths share one group, the texture still holds them once
+//! the GPU has drawn the frame. A later frame with equal paths, such as one that only animates a
 //! sprite, then draws from that texture and is encoded in the main pass alone.
 
 use std::{
@@ -76,9 +76,12 @@ struct PathBatch<'a> {
 /// The paths the window's intermediate texture holds, all rasterized together.
 pub(crate) struct KeptPaths {
     vertices: Vec<PathRasterizationVertex>,
-    /// Whether a command buffer failed since, which may be the one that was to
-    /// rasterize them.
-    pub(crate) failed: Arc<AtomicBool>,
+    /// Whether the texture really holds them: set once the command buffer that
+    /// rasterizes them has completed, and taken back when a later one fails.
+    /// One that is dropped without being committed never sets it.
+    pub(crate) complete: Arc<AtomicBool>,
+    /// Whether the frame being encoded rasterizes them.
+    pub(crate) new: bool,
 }
 
 /// The path batches of a frame, with the rasterization passes they need.
@@ -115,7 +118,7 @@ impl<'a> PathPasses<'a> {
         if keep
             && let Some(kept) = &renderer.kept_paths
             && kept.vertices.len() == vertex_count
-            && !kept.failed.load(Ordering::Acquire)
+            && kept.complete.load(Ordering::Acquire)
             && kept.vertices.iter().copied().eq(vertices(&passes.batches))
         {
             passes.rasterized = true;
@@ -143,7 +146,8 @@ impl<'a> PathPasses<'a> {
             kept_vertices.extend(vertices(&passes.batches));
             renderer.kept_paths = Some(KeptPaths {
                 vertices: kept_vertices,
-                failed: Arc::default(),
+                complete: Arc::default(),
+                new: true,
             });
         }
         Ok(passes)

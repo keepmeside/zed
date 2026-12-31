@@ -843,15 +843,19 @@ impl MetalRenderer {
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let frame_resources = Cell::new(Some((writer.finish(), surface_textures)));
-        let paths_failed = self.kept_paths.as_ref().map(|kept| kept.failed.clone());
+        let kept_paths = self
+            .kept_paths
+            .as_mut()
+            .map(|kept| (kept.complete.clone(), mem::take(&mut kept.new)));
         let block = RcBlock::new(
             move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 // SAFETY: Metal passes the live command buffer that completed.
                 let status = unsafe { command_buffer.as_ref() }.status();
-                if status == MTLCommandBufferStatus::Error
-                    && let Some(paths_failed) = &paths_failed
+                let completed = status == MTLCommandBufferStatus::Completed;
+                if let Some((paths_complete, new)) = &kept_paths
+                    && (*new || !completed)
                 {
-                    paths_failed.store(true, Ordering::Release);
+                    paths_complete.store(completed, Ordering::Release);
                 }
                 if let Some((instance_buffer, _surface_textures)) = frame_resources.take() {
                     instance_buffer_pool.lock().release(instance_buffer);

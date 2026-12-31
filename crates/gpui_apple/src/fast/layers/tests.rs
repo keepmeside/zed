@@ -130,6 +130,59 @@ fn frames_that_keep_their_paths_equal_frames_drawn_from_scratch(cx: &mut gpui::T
     );
 }
 
+#[test]
+fn paths_of_a_frame_that_is_never_committed_are_rasterized_again() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let extent = device_size(64, 64);
+    let scene = |color: u32| {
+        let mut path = Path::new(point(px(8.), px(8.)));
+        path.line_to(point(px(56.), px(8.)));
+        path.line_to(point(px(8.), px(56.)));
+        path.line_to(point(px(8.), px(8.)));
+        path.content_mask = ContentMask {
+            bounds: no_mask().bounds.map(|c| px(c.0)),
+        };
+        path.color = Hsla::from(rgba(color)).into();
+        let mut scene = Scene::default();
+        scene.insert_primitive(path.scale(1.));
+        scene.finish();
+        scene
+    };
+    let red = harness.render(&scene(0xff0000ff), extent);
+
+    let descriptor = objc2_metal::MTLTextureDescriptor::new();
+    // SAFETY: The side is positive and this descriptor creates a 2D texture.
+    unsafe {
+        descriptor.setWidth(64);
+        descriptor.setHeight(64);
+    }
+    descriptor.setPixelFormat(objc2_metal::MTLPixelFormat::BGRA8Unorm);
+    descriptor.setStorageMode(objc2_metal::MTLStorageMode::Private);
+    descriptor.setUsage(objc2_metal::MTLTextureUsage::RenderTarget);
+    let target = harness
+        .renderer
+        .device
+        .newTextureWithDescriptor(&descriptor)
+        .expect("target texture");
+    let green = scene(0x00ff00ff);
+    let abandoned = harness.renderer.render_frame(&green, &target, extent);
+    drop(abandoned.expect("encoded frame"));
+    // A frame without paths that completes in between says nothing about them.
+    let mut plain = Scene::default();
+    plain.insert_primitive(quad(sp(0., 0., 64., 64.), Hsla::from(rgba(0xffffffff))));
+    plain.finish();
+    harness.render(&plain, extent);
+
+    let actual = harness.render(&green, extent);
+    let expected = Harness::new()
+        .expect("a Metal device")
+        .render(&green, extent);
+    assert_ne!(actual, red);
+    assert_same_pixels(&actual, &expected, 64);
+}
+
 #[gpui::test]
 fn equal_paths_are_rasterized_once_until_their_texture_goes(cx: &mut gpui::TestAppContext) {
     let Some(mut harness) = Harness::new() else {
@@ -171,10 +224,10 @@ fn equal_paths_are_rasterized_once_until_their_texture_goes(cx: &mut gpui::TestA
         assert_eq!(harness.render(scene, size), first);
         assert_eq!(harness.renderer.path_rasterizations, 2);
 
-        // A command buffer that failed may be the one that rasterized them.
+        // A later command buffer that fails makes the texture doubtful.
         let kept = harness.renderer.kept_paths.as_ref().expect("kept paths");
-        kept.failed
-            .store(true, std::sync::atomic::Ordering::Release);
+        kept.complete
+            .store(false, std::sync::atomic::Ordering::Release);
         assert_eq!(harness.render(scene, size), first);
         assert_eq!(harness.renderer.path_rasterizations, 3);
         assert_eq!(harness.render(scene, size), first);
