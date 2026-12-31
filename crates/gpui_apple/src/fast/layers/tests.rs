@@ -39,6 +39,150 @@ fn render_div_fixture(cx: &mut gpui::TestAppContext, build: fn() -> gpui::Div) -
     rounded_clip_tests::render_with(cx, build, |scene, size| harness.render(scene, size))
 }
 
+thread_local! {
+    /// The paths and the colour behind them that `paths_fixture` draws.
+    static PATHS_FIXTURE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Up to four triangles over a background: half of `paths` picks their places,
+/// which may overlap, and which of them a rounded box clips. An odd `paths`
+/// differs from the one before it in the colours alone.
+fn paths_fixture() -> gpui::Div {
+    use gpui::{ParentElement as _, Styled as _};
+    let (paths, background) = PATHS_FIXTURE.get();
+    let mut random = (paths / 2).wrapping_mul(0x9E37_79B9) ^ 0x5bd1_e995;
+    let mut next = move |below: u32| {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random % below
+    };
+    let mut root = gpui::div()
+        .relative()
+        .size(px(64.))
+        .bg(gpui::rgb(0xffffff - background * 0x10));
+    for _ in 0..next(5) {
+        let (x, y) = (next(6) as f32 * 9.3, next(6) as f32 * 9.3);
+        let color = gpui::rgba((next(0x100_0000) ^ (paths % 2 * 0x80_8080)) << 8 | 0xcc);
+        let triangle = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let start = bounds.origin + gpui::point(px(x), px(y));
+                let mut path = Path::new(start);
+                path.line_to(start + gpui::point(px(15.), px(4.)));
+                path.line_to(start + gpui::point(px(3.), px(15.)));
+                path.line_to(start);
+                window.paint_path(path, color);
+            },
+        )
+        .absolute()
+        .size(px(64.));
+        root = if next(2) == 0 {
+            root.child(triangle)
+        } else {
+            root.child(
+                gpui::div()
+                    .absolute()
+                    .size(px(64.))
+                    .rounded(px(20.))
+                    .overflow_hidden()
+                    .child(triangle),
+            )
+        };
+    }
+    root
+}
+
+#[gpui::test]
+fn frames_that_keep_their_paths_equal_frames_drawn_from_scratch(cx: &mut gpui::TestAppContext) {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let mut kept_frames = 0;
+    for paths in 0..60 {
+        // Every set of paths is drawn over three backgrounds, then the one
+        // before it comes back for a frame.
+        for (paths, background) in [
+            (paths, 0),
+            (paths, 1),
+            (paths, 2),
+            (paths.max(1) - 1, 3),
+            (paths, 0),
+        ] {
+            PATHS_FIXTURE.set((paths, background));
+            let before = harness.renderer.path_rasterizations;
+            rounded_clip_tests::render_with(cx, paths_fixture, |scene, size| {
+                let actual = harness.render(scene, size);
+                let expected = Harness::new().expect("a Metal device").render(scene, size);
+                assert_same_pixels(&actual, &expected, size.width.0 as usize);
+                actual
+            });
+            if harness.renderer.kept_paths.is_some()
+                && harness.renderer.path_rasterizations == before
+            {
+                kept_frames += 1;
+            }
+        }
+    }
+    assert!(
+        kept_frames >= 40,
+        "only {kept_frames} frames kept their paths"
+    );
+}
+
+#[gpui::test]
+fn equal_paths_are_rasterized_once_until_their_texture_goes(cx: &mut gpui::TestAppContext) {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    // Two triangles apart from each other, one of them clipped.
+    fn two_paths() -> gpui::Div {
+        use gpui::{ParentElement as _, Styled as _};
+        fn triangle(x: f32) -> gpui::Div {
+            gpui::div().absolute().size(px(64.)).child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        let start = bounds.origin + gpui::point(px(x), px(24.));
+                        let mut path = Path::new(start);
+                        path.line_to(start + gpui::point(px(12.), px(0.)));
+                        path.line_to(start + gpui::point(px(0.), px(12.)));
+                        path.line_to(start);
+                        window.paint_path(path, gpui::red());
+                    },
+                )
+                .size(px(64.)),
+            )
+        }
+        gpui::div()
+            .relative()
+            .size(px(64.))
+            .bg(gpui::white())
+            .child(triangle(4.))
+            .child(triangle(44.).rounded(px(20.)).overflow_hidden())
+    }
+    rounded_clip_tests::render_with(cx, two_paths, |scene, size| {
+        let first = harness.render(scene, size);
+        assert_eq!(harness.renderer.path_rasterizations, 1);
+        assert_eq!(harness.render(scene, size), first);
+        assert_eq!(harness.renderer.path_rasterizations, 1);
+
+        harness.renderer.release_window_path_textures();
+        assert_eq!(harness.render(scene, size), first);
+        assert_eq!(harness.renderer.path_rasterizations, 2);
+
+        // A command buffer that failed may be the one that rasterized them.
+        let kept = harness.renderer.kept_paths.as_ref().expect("kept paths");
+        kept.failed
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(harness.render(scene, size), first);
+        assert_eq!(harness.renderer.path_rasterizations, 3);
+        assert_eq!(harness.render(scene, size), first);
+        assert_eq!(harness.renderer.path_rasterizations, 3);
+        first
+    });
+}
+
 #[gpui::test]
 fn rounded_overflow_inside_scroll_tiles_matches_direct_pixels(cx: &mut gpui::TestAppContext) {
     let mut harness = Harness::new().expect("rounded clipping regression requires a Metal device");

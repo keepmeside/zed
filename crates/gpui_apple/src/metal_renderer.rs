@@ -19,7 +19,7 @@ use objc2_foundation::{NSRange, NSString};
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
+    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice,
     MTLDrawable, MTLFunction, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat,
     MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
@@ -34,7 +34,7 @@ use parking_lot::Mutex;
 
 use std::{
     cell::Cell, collections::HashMap, iter, mem, mem::MaybeUninit, ops::Range, ptr, slice,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 // Exported to metal
@@ -174,6 +174,11 @@ pub struct MetalRenderer {
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     pub(crate) path_intermediate_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     pub(crate) path_intermediate_msaa_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// The paths `path_intermediate_texture` holds, if a later frame may draw
+    /// them from there again.
+    pub(crate) kept_paths: Option<crate::fast::paths::KeptPaths>,
+    #[cfg(test)]
+    pub(crate) path_rasterizations: usize,
     path_sample_count: u32,
     effect_composite_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     effect_pass_vertex_function: Retained<ProtocolObject<dyn MTLFunction>>,
@@ -188,6 +193,7 @@ pub struct MetalRenderer {
     pub(crate) fast_layers: crate::fast::layers::TileCache,
 }
 
+#[derive(Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct PathRasterizationVertex {
     pub xy_position: Point<ScaledPixels>,
@@ -495,6 +501,9 @@ impl MetalRenderer {
             core_video_texture_cache,
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
+            kept_paths: None,
+            #[cfg(test)]
+            path_rasterizations: 0,
             path_sample_count: PATH_SAMPLE_COUNT,
             effect_composite_pipeline_state,
             effect_pass_vertex_function,
@@ -652,6 +661,7 @@ impl MetalRenderer {
     /// for a full-screen Retina window) until a frame draws a path again. Called when the window
     /// is resized and when it stops being visible (minimized, hidden, on another Space, covered).
     pub fn release_window_path_textures(&mut self) {
+        self.kept_paths = None;
         self.path_intermediate_texture = None;
         self.path_intermediate_msaa_texture = None;
     }
@@ -686,6 +696,7 @@ impl MetalRenderer {
         // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
         // https://github.com/zed-industries/zed/issues/36229
         if size.width.0 <= 0 || size.height.0 <= 0 {
+            self.kept_paths = None;
             self.path_intermediate_texture = None;
             self.path_intermediate_msaa_texture = None;
             return Ok(());
@@ -702,6 +713,7 @@ impl MetalRenderer {
             return Ok(());
         }
 
+        self.kept_paths = None;
         self.path_intermediate_texture = None;
         self.path_intermediate_msaa_texture = None;
         let textures = new_path_intermediate_textures(
@@ -823,12 +835,24 @@ impl MetalRenderer {
             &mut surface_textures,
         );
         self.retire_effect_resources();
+        if command_buffer.is_err() {
+            // The passes this frame encoded are never run.
+            self.kept_paths = None;
+        }
         let command_buffer = command_buffer?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let frame_resources = Cell::new(Some((writer.finish(), surface_textures)));
+        let paths_failed = self.kept_paths.as_ref().map(|kept| kept.failed.clone());
         let block = RcBlock::new(
-            move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes the live command buffer that completed.
+                let status = unsafe { command_buffer.as_ref() }.status();
+                if status == MTLCommandBufferStatus::Error
+                    && let Some(paths_failed) = &paths_failed
+                {
+                    paths_failed.store(true, Ordering::Release);
+                }
                 if let Some((instance_buffer, _surface_textures)) = frame_resources.take() {
                     instance_buffer_pool.lock().release(instance_buffer);
                 }
@@ -2697,7 +2721,6 @@ mod tests {
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     };
-    use objc2_metal::MTLCommandBufferStatus;
 
     #[test]
     fn path_intermediate_textures_are_reused_until_resize() -> Result<()> {

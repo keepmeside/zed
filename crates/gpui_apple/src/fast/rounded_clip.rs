@@ -1,12 +1,16 @@
 //! Evaluate independent rounded padding edges directly in colour fragments.
 //! Nested scopes append geometry and siblings restore the enclosing stack.
-//! Only actual path batches restart the colour pass; rounded containers do
-//! not allocate textures or encode mask render passes.
+//! Only path batches that come near each other restart the colour pass (see
+//! `fast::paths`); rounded containers do not allocate textures or encode mask
+//! render passes.
 
 use std::{mem, ptr::NonNull};
 
 use anyhow::{Context as _, Result};
-use gpui::{AtlasTextureId, DevicePixels, LayerFrame, PrimitiveBatch, Scene, SceneBatch, Size};
+use gpui::{
+    AtlasTextureId, DevicePixels, LayerFrame, Path, PrimitiveBatch, ScaledPixels, Scene,
+    SceneBatch, Size,
+};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVMetalTexture;
@@ -15,6 +19,7 @@ use objc2_metal::{
     MTLRenderCommandEncoder, MTLResourceOptions, MTLTexture,
 };
 
+use crate::fast::paths::PathPasses;
 use crate::metal_renderer::{
     InstanceBindings, InstanceBufferWriter, MetalRenderer, new_command_encoder_for_texture,
     write_instances,
@@ -60,6 +65,41 @@ pub(crate) fn draws_paths(scene: &Scene) -> bool {
                 .and_then(|frame| frame.content.scene())
                 .is_some_and(draws_paths)
         })
+}
+
+/// The path batches of `scene` and the scenes it clips, in the order `encode`
+/// draws them.
+fn collect_paths<'a>(scene: &'a Scene, batches: &mut Vec<&'a [Path<ScaledPixels>]>) {
+    for batch in scene.batches() {
+        match batch {
+            PrimitiveBatch::Paths(range) if !range.is_empty() => batches.push(&scene.paths[range]),
+            PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                if let Some(child) =
+                    group(scene, texture_id).and_then(|frame| frame.content.scene())
+                {
+                    for _ in range {
+                        collect_paths(child, batches);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Begins the path passes of a frame that draws `scene`.
+fn begin_paths<'a>(
+    renderer: &mut MetalRenderer,
+    scene: &'a Scene,
+    writer: &mut InstanceBufferWriter,
+    viewport: Size<DevicePixels>,
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Result<PathPasses<'a>> {
+    let mut batches = Vec::new();
+    if draws_paths(scene) {
+        collect_paths(scene, &mut batches);
+    }
+    PathPasses::begin(renderer, batches, writer, viewport, commands)
 }
 
 pub(crate) fn default_mask(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
@@ -134,6 +174,7 @@ pub(crate) fn draw(
     let queue = renderer.command_queue.clone();
     let command_buffer = queue.commandBuffer().context("creating command buffer")?;
     crate::fast::dynamic_textures::encode_uploads(&command_buffer);
+    let mut passes = begin_paths(renderer, scene, writer, viewport, &command_buffer)?;
     let alpha = if renderer.opaque { 1. } else { 0. };
     let encoder = new_command_encoder_for_texture(
         &command_buffer,
@@ -155,6 +196,7 @@ pub(crate) fn draw(
         viewport,
         &command_buffer,
         &mut Vec::new(),
+        &mut passes,
         surface_textures,
         encoder,
     )?
@@ -175,9 +217,11 @@ pub(crate) fn draw_tile(
 ) -> Result<()> {
     let old_texture = renderer.path_intermediate_texture.take();
     let old_msaa = renderer.path_intermediate_msaa_texture.take();
+    let old_kept_paths = renderer.kept_paths.take();
     let result = (|| {
         renderer.update_path_intermediate_textures(viewport)?;
         let bindings = write_instances(scene, writer)?;
+        let mut passes = begin_paths(renderer, scene, writer, viewport, commands)?;
         let encoder =
             new_command_encoder_for_texture(commands, texture, viewport, Some(background))?;
         encode(
@@ -189,6 +233,7 @@ pub(crate) fn draw_tile(
             viewport,
             commands,
             &mut Vec::new(),
+            &mut passes,
             surface_textures,
             encoder,
         )?
@@ -197,6 +242,7 @@ pub(crate) fn draw_tile(
     })();
     renderer.path_intermediate_texture = old_texture;
     renderer.path_intermediate_msaa_texture = old_msaa;
+    renderer.kept_paths = old_kept_paths;
     result
 }
 
@@ -210,6 +256,7 @@ fn encode(
     viewport: Size<DevicePixels>,
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     clips: &mut Vec<Clip>,
+    passes: &mut PathPasses,
     surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     mut encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
@@ -279,6 +326,7 @@ fn encode(
                             viewport,
                             commands,
                             clips,
+                            passes,
                             surface_textures,
                             encoder,
                         )?;
@@ -291,27 +339,18 @@ fn encode(
                 }
             }
             PrimitiveBatch::Paths(range) => {
-                encoder.endEncoding();
-                let paths = &scene.paths[range];
-                let path_textures = renderer.window_path_textures();
-                let drawn = renderer.draw_paths_to_intermediate(
-                    paths,
+                if range.is_empty() {
+                    continue;
+                }
+                encoder = passes.draw_next(
+                    renderer,
                     writer,
+                    texture,
                     viewport,
                     commands,
-                    &path_textures,
+                    encoder,
+                    |renderer, encoder| bind(encoder, clips, &renderer.device),
                 )?;
-                encoder = new_command_encoder_for_texture(commands, texture, viewport, None)?;
-                bind(&encoder, clips, &renderer.device);
-                if drawn {
-                    renderer.draw_paths_from_intermediate(
-                        paths,
-                        writer,
-                        viewport,
-                        &encoder,
-                        &path_textures,
-                    )?;
-                }
             }
             PrimitiveBatch::Surfaces(range) => renderer.draw_surfaces(
                 &scene.surfaces[range.clone()],

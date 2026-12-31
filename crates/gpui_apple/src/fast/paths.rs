@@ -18,11 +18,23 @@
 //! them. Each batch's pixels in the intermediate texture are then the same as
 //! if it had been rasterized alone into the cleared texture, so the image is
 //! the same as upstream's.
+//!
+//! When all of a frame's paths share one group, the texture still holds them in
+//! the next frame. A frame with equal paths, such as one that only animates a
+//! sprite, then draws from that texture and is encoded in the main pass alone.
 
-use std::{mem, ops::Range, ptr};
+use std::{
+    mem,
+    ops::Range,
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use anyhow::{Context as _, Result};
-use gpui::{Bounds, DevicePixels, PrimitiveBatch, ScaledPixels, Scene, SceneBatch, Size};
+use gpui::{Bounds, DevicePixels, Path, PrimitiveBatch, ScaledPixels, Scene, SceneBatch, Size};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVMetalTexture;
@@ -46,15 +58,145 @@ const PATH_BATCH_MARGIN: f32 = 2.;
 /// none of them costs more than the render passes it would save.
 const MAX_GROUP_PATH_BATCHES: usize = 64;
 
+/// Past this many vertices (about 2 MB), a frame's paths are not kept to be
+/// compared with the next frame's.
+const MAX_KEPT_VERTICES: usize = 16_384;
+
 /// A non-empty `PrimitiveBatch::Paths`: its paths, its vertices in the frame's
 /// path vertices, and the bounds everything it draws stays within.
-struct PathBatch {
-    paths: Range<usize>,
+struct PathBatch<'a> {
+    paths: &'a [Path<ScaledPixels>],
     vertices: Range<usize>,
     bounds: Bounds<ScaledPixels>,
     /// For the first batch of a group, the vertices of the whole group,
     /// rasterized together before the batch is drawn.
     group: Option<Range<usize>>,
+}
+
+/// The paths the window's intermediate texture holds, all rasterized together.
+pub(crate) struct KeptPaths {
+    vertices: Vec<PathRasterizationVertex>,
+    /// Whether a command buffer failed since, which may be the one that was to
+    /// rasterize them.
+    pub(crate) failed: Arc<AtomicBool>,
+}
+
+/// The path batches of a frame, with the rasterization passes they need.
+pub(crate) struct PathPasses<'a> {
+    batches: Vec<PathBatch<'a>>,
+    next: usize,
+    vertices: Option<InstanceBinding>,
+    rasterized: bool,
+}
+
+impl<'a> PathPasses<'a> {
+    /// Plans the frame's path batches, given in drawing order, and rasterizes
+    /// the first group unless the intermediate texture still holds it. Doing so
+    /// before the main pass begins saves ending the main pass for it.
+    pub(crate) fn begin(
+        renderer: &mut MetalRenderer,
+        batches: impl IntoIterator<Item = &'a [Path<ScaledPixels>]>,
+        writer: &mut InstanceBufferWriter,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<Self> {
+        let mut passes = PathPasses {
+            batches: plan_paths(batches),
+            next: 0,
+            vertices: None,
+            rasterized: false,
+        };
+        let vertex_count = passes.batches.last().map_or(0, |last| last.vertices.end);
+        if vertex_count == 0 {
+            return Ok(passes);
+        }
+        let groups = passes.batches.iter().filter(|batch| batch.group.is_some());
+        let keep = groups.count() == 1 && vertex_count <= MAX_KEPT_VERTICES;
+        if keep
+            && let Some(kept) = &renderer.kept_paths
+            && kept.vertices.len() == vertex_count
+            && !kept.failed.load(Ordering::Acquire)
+            && kept.vertices.iter().copied().eq(vertices(&passes.batches))
+        {
+            passes.rasterized = true;
+            return Ok(passes);
+        }
+
+        let kept = renderer.kept_paths.take();
+        // The plan counted these same vertices, so the iterator yields exactly
+        // `vertex_count` of them and every reserved slot is written.
+        passes.vertices = Some(writer.write_iter(Counted {
+            inner: vertices(&passes.batches),
+            remaining: vertex_count,
+        })?);
+        let first_group = passes.batches.first().and_then(|batch| batch.group.clone());
+        passes.rasterized = rasterize_group(
+            renderer,
+            passes.vertices.as_ref(),
+            first_group,
+            viewport_size,
+            command_buffer,
+        )?;
+        if keep && passes.rasterized {
+            let mut kept_vertices = kept.map_or_else(Vec::new, |kept| kept.vertices);
+            kept_vertices.clear();
+            kept_vertices.extend(vertices(&passes.batches));
+            renderer.kept_paths = Some(KeptPaths {
+                vertices: kept_vertices,
+                failed: Arc::default(),
+            });
+        }
+        Ok(passes)
+    }
+
+    /// Draws the frame's next path batch with the main pass's `encoder`, which
+    /// this ends and begins again when the batch starts another group. `resume`
+    /// is given the new encoder.
+    pub(crate) fn draw_next(
+        &mut self,
+        renderer: &mut MetalRenderer,
+        writer: &mut InstanceBufferWriter,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        mut encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
+        resume: impl FnOnce(&MetalRenderer, &ProtocolObject<dyn MTLRenderCommandEncoder>),
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+        let index = self.next;
+        self.next += 1;
+        let Some(batch) = self.batches.get(index) else {
+            return Ok(encoder);
+        };
+        if index > 0 && batch.group.is_some() {
+            encoder.endEncoding();
+            self.rasterized = rasterize_group(
+                renderer,
+                self.vertices.as_ref(),
+                batch.group.clone(),
+                viewport_size,
+                command_buffer,
+            )?;
+            encoder =
+                new_command_encoder_for_texture(command_buffer, texture, viewport_size, None)?;
+            resume(renderer, &encoder);
+        }
+        // A batch without vertices left its bounds in the cleared texture
+        // transparent: compositing them draws nothing.
+        if self.rasterized && !batch.vertices.is_empty() {
+            let path_textures = renderer.window_path_textures();
+            if let Err(error) = renderer.draw_paths_from_intermediate(
+                batch.paths,
+                writer,
+                viewport_size,
+                &encoder,
+                &path_textures,
+            ) {
+                encoder.endEncoding();
+                return Err(error);
+            }
+        }
+        Ok(encoder)
+    }
 }
 
 /// Forwarded to by `MetalRenderer::draw_primitives_to_texture`. Encodes the
@@ -91,9 +233,6 @@ pub(crate) fn draw_primitives_to_texture(
     if scene.paths.is_empty() {
         return Ok(None);
     }
-    let path_batches = plan_paths(scene);
-    let vertices = write_vertices(scene, &path_batches, writer)?;
-
     let command_queue = renderer.command_queue.clone();
     let command_buffer = command_queue
         .commandBuffer()
@@ -101,18 +240,17 @@ pub(crate) fn draw_primitives_to_texture(
     crate::fast::dynamic_textures::encode_uploads(&command_buffer);
     let alpha = if renderer.opaque { 1. } else { 0. };
 
-    // The first group is rasterized before the main pass, which saves ending
-    // the main pass for it.
-    let mut rasterized = match path_batches.first() {
-        Some(first) => rasterize_group(
-            renderer,
-            vertices.as_ref(),
-            first.group.clone(),
-            viewport_size,
-            &command_buffer,
-        )?,
-        None => false,
-    };
+    let path_batches = scene.batches().filter_map(|batch| match batch {
+        PrimitiveBatch::Paths(range) => Some(&scene.paths[range]),
+        _ => None,
+    });
+    let mut passes = PathPasses::begin(
+        renderer,
+        path_batches,
+        writer,
+        viewport_size,
+        &command_buffer,
+    )?;
 
     let mut command_encoder = new_command_encoder_for_texture(
         &command_buffer,
@@ -125,9 +263,6 @@ pub(crate) fn draw_primitives_to_texture(
             alpha,
         }),
     )?;
-    let mut path_batches = path_batches.iter().enumerate();
-    // The textures `rasterize_group` draws into, which the paths are copied from.
-    let path_textures = renderer.window_path_textures();
 
     for batch in scene.scene_batches() {
         let batch = match batch {
@@ -157,40 +292,15 @@ pub(crate) fn draw_primitives_to_texture(
                 if range.is_empty() {
                     continue;
                 }
-                let Some((index, path_batch)) = path_batches.next() else {
-                    continue;
-                };
-                if index > 0 && path_batch.group.is_some() {
-                    command_encoder.endEncoding();
-                    rasterized = rasterize_group(
-                        renderer,
-                        vertices.as_ref(),
-                        path_batch.group.clone(),
-                        viewport_size,
-                        &command_buffer,
-                    )?;
-                    command_encoder = new_command_encoder_for_texture(
-                        &command_buffer,
-                        texture,
-                        viewport_size,
-                        None,
-                    )?;
-                }
-                // A batch without vertices left its bounds in the cleared
-                // texture transparent: compositing them draws nothing.
-                if !rasterized || path_batch.vertices.is_empty() {
-                    continue;
-                }
-                if let Err(error) = renderer.draw_paths_from_intermediate(
-                    &scene.paths[range],
+                command_encoder = passes.draw_next(
+                    renderer,
                     writer,
+                    texture,
                     viewport_size,
-                    &command_encoder,
-                    &path_textures,
-                ) {
-                    command_encoder.endEncoding();
-                    return Err(error);
-                }
+                    &command_buffer,
+                    command_encoder,
+                    |_, _| {},
+                )?;
             }
             PrimitiveBatch::Underlines(range) => {
                 renderer.draw_underlines(range, instance_bindings, viewport_size, &command_encoder)
@@ -233,17 +343,15 @@ pub(crate) fn draw_primitives_to_texture(
     Ok(Some(command_buffer))
 }
 
-/// Lays out every path batch's rasterization vertices, in the order of the
-/// scene's batches, and groups the batches.
-fn plan_paths(scene: &Scene) -> Vec<PathBatch> {
+/// Lays out every path batch's rasterization vertices, in drawing order, and
+/// groups the batches. Empty batches are left out.
+fn plan_paths<'a>(
+    batches: impl IntoIterator<Item = &'a [Path<ScaledPixels>]>,
+) -> Vec<PathBatch<'a>> {
     let mut path_batches: Vec<PathBatch> = Vec::new();
     let mut vertex_count = 0usize;
     let mut group_start = 0;
-    for batch in scene.batches() {
-        let PrimitiveBatch::Paths(range) = batch else {
-            continue;
-        };
-        let paths = &scene.paths[range.clone()];
+    for paths in batches {
         let Some(first_path) = paths.first() else {
             continue;
         };
@@ -265,7 +373,7 @@ fn plan_paths(scene: &Scene) -> Vec<PathBatch> {
             group_start = path_batches.len();
         }
         path_batches.push(PathBatch {
-            paths: range,
+            paths,
             vertices: first_vertex..vertex_count,
             bounds: union,
             group: None,
@@ -284,21 +392,14 @@ fn close_group(group: &mut [PathBatch]) {
     }
 }
 
-/// Writes the rasterization vertices of every planned batch into the instance
-/// buffer in one allocation, as upstream's `draw_paths_to_intermediate` builds
-/// them for each batch. Returns `None` when no path has vertices.
-fn write_vertices(
-    scene: &Scene,
-    path_batches: &[PathBatch],
-    writer: &mut InstanceBufferWriter,
-) -> Result<Option<InstanceBinding>> {
-    let count = path_batches.last().map_or(0, |last| last.vertices.end);
-    if count == 0 {
-        return Ok(None);
-    }
-    let vertices = path_batches
+/// The rasterization vertices of every planned batch, as upstream's
+/// `draw_paths_to_intermediate` builds them for each batch.
+fn vertices<'a>(
+    path_batches: &'a [PathBatch<'a>],
+) -> impl Iterator<Item = PathRasterizationVertex> + 'a {
+    path_batches
         .iter()
-        .flat_map(|batch| &scene.paths[batch.paths.clone()])
+        .flat_map(|batch| batch.paths)
         .flat_map(|path| {
             let bounds = path.bounds.intersect(&path.content_mask.bounds);
             path.vertices.iter().map(move |v| PathRasterizationVertex {
@@ -307,14 +408,7 @@ fn write_vertices(
                 color: path.color,
                 bounds,
             })
-        });
-    // The plan counted these same vertices, so the iterator yields exactly
-    // `count` of them and every reserved slot is written.
-    let binding = writer.write_iter(Counted {
-        inner: vertices,
-        remaining: count,
-    })?;
-    Ok(Some(binding))
+        })
 }
 
 /// An iterator whose length is known ahead, which `write_iter` needs to
@@ -345,7 +439,7 @@ impl<I: Iterator> ExactSizeIterator for Counted<I> {}
 /// `draw_paths_to_intermediate` does for a batch. Returns false if there is
 /// nothing to rasterize.
 fn rasterize_group(
-    renderer: &MetalRenderer,
+    renderer: &mut MetalRenderer,
     vertices: Option<&InstanceBinding>,
     group: Option<Range<usize>>,
     viewport_size: Size<DevicePixels>,
@@ -354,6 +448,10 @@ fn rasterize_group(
     let (Some(vertices), Some(group)) = (vertices, group.filter(|group| !group.is_empty())) else {
         return Ok(false);
     };
+    #[cfg(test)]
+    {
+        renderer.path_rasterizations += 1;
+    }
     let intermediate_texture = renderer
         .path_intermediate_texture
         .as_ref()
