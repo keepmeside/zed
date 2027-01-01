@@ -25,12 +25,13 @@ pub struct TextSweep {
 }
 
 impl TextSweep {
+    fn moves(&self) -> bool {
+        !self.period.is_zero() && self.reach.0 > 0.
+    }
+
     /// How lit a glyph that starts at `x` is, 0 to 1, `elapsed` time after the
-    /// animation clock started.
+    /// animation clock started. Only for a sweep that [`Self::moves`].
     fn light_at(&self, x: Pixels, elapsed: Duration) -> f32 {
-        if self.period.is_zero() || self.reach.0 <= 0. {
-            return 0.;
-        }
         let into_pass = Duration::from_nanos((elapsed.as_nanos() % self.period.as_nanos()) as u64);
         let progress = into_pass.as_secs_f32() / self.period.as_secs_f32();
         let middle = progress * (self.width + self.reach * 2.).0 - self.reach.0;
@@ -70,7 +71,8 @@ impl Window {
     /// Paints with `paint`, whose text a band of light crosses. The text is
     /// painted once: on later frames the window moves the light in the scene it
     /// already has. Emoji and decorations keep their colors. With
-    /// [`App::reduce_motion`] the text is painted without the light.
+    /// [`App::reduce_motion`], and for a sweep without a period or a reach, the
+    /// text is painted without the light.
     ///
     /// The text is drawn without subpixel antialiasing.
     pub fn with_text_sweep<R>(
@@ -80,19 +82,18 @@ impl Window {
         paint: impl FnOnce(&mut Self, &mut App) -> R,
     ) -> R {
         self.invalidator.debug_assert_paint();
-        if cx.reduce_motion() {
-            return paint(self, cx);
-        }
-        // A scroll layer keeps its content as pictures, in which a sprite
-        // cannot change. Asking for a frame from inside it makes the container
-        // draw without its layer, and the light moves there.
-        let still_at = crate::fast::layers::paint::inside_layer(self).then(|| {
-            self.request_animation_frame();
-            self.animation_elapsed(cx)
+        let painted = (sweep.moves() && !cx.reduce_motion()).then(|| PaintedSweep {
+            sweep,
+            // A scroll layer keeps its content as pictures, in which a sprite
+            // cannot change. Asking for a frame from inside it makes the
+            // container draw without its layer, and the light moves there.
+            still_at: crate::fast::layers::paint::inside_layer(self).then(|| {
+                self.request_animation_frame();
+                self.animation_elapsed(cx)
+            }),
         });
-        let around = self
-            .fast_text_sweep
-            .replace(PaintedSweep { sweep, still_at });
+        // Nor does a sweep around one that stands still light the text.
+        let around = std::mem::replace(&mut self.fast_text_sweep, painted);
         let result = paint(self, cx);
         self.fast_text_sweep = around;
         result
@@ -124,13 +125,6 @@ mod tests {
     use super::*;
     use crate::{hsla, px};
 
-    const RESTING: Hsla = Hsla {
-        h: 0.5,
-        s: 0.2,
-        l: 0.4,
-        a: 0.8,
-    };
-
     fn sweep() -> TextSweep {
         TextSweep {
             period: Duration::from_secs(1),
@@ -155,23 +149,5 @@ mod tests {
         assert!((light(40., 500) - 0.5).abs() < 1e-5);
         assert_eq!(light(75., 500), 0.);
         assert_eq!(light(50., 500), light(50., 7500));
-    }
-
-    #[test]
-    fn a_sweep_that_cannot_move_lights_nothing() {
-        let still = TextSweep {
-            period: Duration::ZERO,
-            ..sweep()
-        };
-        let narrow = TextSweep {
-            reach: px(0.),
-            ..sweep()
-        };
-        for sweep in [still, narrow] {
-            assert_eq!(
-                sweep.color_at(px(50.), RESTING, 1., Duration::from_millis(500)),
-                RESTING
-            );
-        }
     }
 }
