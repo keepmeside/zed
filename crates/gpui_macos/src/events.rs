@@ -25,7 +25,7 @@ use objc2_app_kit::{
     NSModeSwitchFunctionKey, NSPageDownFunctionKey, NSPageUpFunctionKey, NSRightArrowFunctionKey,
     NSUpArrowFunctionKey,
 };
-use std::{borrow::Cow, cell::Cell, ffi::c_void};
+use std::{borrow::Cow, cell::RefCell, ffi::c_void};
 
 pub(crate) const ESCAPE_KEY: u16 = 0x1b;
 
@@ -360,18 +360,53 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
             | NSEventModifierFlags::Command
             | NSEventModifierFlags::Function,
     );
-    let composed = composed_with_dead_key(
-        native_event.r#type() == NSEventType::KeyUp,
-        native_event.timestamp(),
-        code,
-        characters.is_empty() && !chord,
+    let layout_modifiers = key_char_layout_modifiers(
+        flags.contains(NSEventModifierFlags::Shift),
+        flags.contains(NSEventModifierFlags::Option),
+        flags.contains(NSEventModifierFlags::CapsLock),
     );
-    if chord || composed {
+    let key_up = native_event.r#type() == NSEventType::KeyUp;
+    let press = Press {
+        timestamp: native_event.timestamp(),
+        code,
+        characters: characters.clone(),
+    };
+    let composed = !chord
+        && DEAD_KEY.with_borrow_mut(|state| {
+            state.takes(key_up, press, |dead_key| {
+                with_current_layout(|layout| unsafe {
+                    translate_key(layout, code, layout_modifiers, dead_key)
+                })
+                .flatten()
+            })
+        });
+    if composed {
         return parse_pressed_key(native_event);
+    }
+    if !chord
+        && is_injected_text(
+            &characters,
+            code,
+            layout_modifiers,
+            |code, modifiers| {
+                with_current_layout(|layout| unsafe { key_text(layout, code, modifiers) }).flatten()
+            },
+            || unsafe { crate::window::is_ime_input_source_active() },
+        )
+    {
+        return Keystroke {
+            modifiers: Modifiers::default(),
+            key: String::new(),
+            key_char: Some(characters),
+        };
+    }
+    // Any other pressed key ends a dead key that was waiting; text from another app does not.
+    if !key_up {
+        forget_dead_key();
     }
 
     // A pressed Return is "\r" and is read below.
-    if characters.starts_with('\n') && is_line_breaks(&characters) {
+    if !chord && characters.starts_with('\n') && is_line_breaks(&characters) {
         return Keystroke {
             modifiers: read_modifiers(native_event),
             key: "enter".to_string(),
@@ -379,30 +414,11 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         };
     }
 
-    let layout_modifiers = key_char_layout_modifiers(
-        flags.contains(NSEventModifierFlags::Shift),
-        flags.contains(NSEventModifierFlags::Option),
-        flags.contains(NSEventModifierFlags::CapsLock),
-    );
-    if is_injected_text(
-        &characters,
-        code,
-        layout_modifiers,
-        chars_for_key::<LONGEST_KEY_TEXT>,
-        || unsafe { crate::window::is_ime_input_source_active() },
-    ) {
-        return Keystroke {
-            modifiers: Modifiers::default(),
-            key: String::new(),
-            key_char: Some(characters),
-        };
-    }
-
     parse_pressed_key(native_event)
 }
 
-/// UTF-16 units one key of a layout can type; a layout may give a key a whole word.
-const LONGEST_KEY_TEXT: usize = 64;
+/// The most UTF-16 units UCKeyTranslate gives for one key, by its documentation.
+const LONGEST_KEY_TEXT: usize = 255;
 
 fn is_line_breaks(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| matches!(c, '\n' | '\r'))
@@ -410,12 +426,13 @@ fn is_line_breaks(text: &str) -> bool {
 
 /// Whether `characters` cannot come from pressing the key `code` with these modifiers: they are
 /// more than one letter, or one printable letter, and `layout` gives that key something else.
-/// A space stays the space key, which types the same.
+/// A space stays the space key, which types the same. `layout` gives `None` when it can't be read,
+/// and an empty text for a key that types nothing.
 fn is_injected_text(
     characters: &str,
     code: CGKeyCode,
     layout_modifiers: u32,
-    layout: impl Fn(CGKeyCode, u32) -> String,
+    layout: impl FnOnce(CGKeyCode, u32) -> Option<String>,
     ime_is_active: impl FnOnce() -> bool,
 ) -> bool {
     if characters.is_empty() || characters == " " || is_line_breaks(characters) {
@@ -432,51 +449,74 @@ fn is_injected_text(
     if one_letter && characters.chars().all(char::is_control) {
         return false;
     }
-    if layout(code, layout_modifiers) == characters {
-        return false;
+    match layout(code, layout_modifiers) {
+        Some(typed) if typed == characters => false,
+        // One letter says nothing where an input method such as Korean reports its own letters for
+        // the keys, or where the layout can't be read.
+        Some(_) => !one_letter || !ime_is_active(),
+        None => !one_letter,
     }
-    // One letter says nothing where the layout is unknown (even its first key is empty), or where
-    // an input method such as Korean reports its own letters for the keys.
-    !one_letter || (!layout(0, NO_MOD).is_empty() && !ime_is_active())
 }
 
-/// The key after a dead key reports the composed letter ("é"), or both letters when they do not
-/// compose ("^q"). The layout gives that key neither, yet it was pressed.
-#[derive(Clone, Copy, Default)]
+/// One key event, by what stays the same when macOS hands it over twice, as a key equivalent and as
+/// a key down.
+#[derive(Clone, Debug, PartialEq)]
+struct Press {
+    timestamp: f64,
+    code: CGKeyCode,
+    characters: String,
+}
+
+/// The key after a dead key reports the composed letter ("\u{e9}"), or both letters when they do not
+/// compose ("\u{b4}q"). The layout gives that key neither, yet it was pressed.
+#[derive(Default)]
 struct DeadKeyState {
-    /// A dead key went down and the key that ends it has not.
-    pending: bool,
-    /// The key press that ended a dead key, until the next key goes down.
-    composed: Option<(f64, CGKeyCode)>,
+    /// What UCKeyTranslate keeps of the dead key that went down, 0 when none waits for its letter.
+    waiting: u32,
+    /// The last key press that was a dead key or ended one.
+    last: Option<Press>,
 }
 
 thread_local! {
-    static DEAD_KEY: Cell<DeadKeyState> = const {
-        Cell::new(DeadKeyState { pending: false, composed: None })
-    };
+    static DEAD_KEY: RefCell<DeadKeyState> = RefCell::default();
 }
 
-/// Whether this event is a dead key or belongs to the key after one. macOS can hand over the same
-/// key press twice, as a key equivalent and as a key down; both get the same answer.
-fn composed_with_dead_key(
-    key_up: bool,
-    timestamp: f64,
-    code: CGKeyCode,
-    is_dead_key: bool,
-) -> bool {
-    let mut state = DEAD_KEY.get();
-    if key_up {
-        return state.pending || state.composed.is_some_and(|(_, composed)| composed == code);
+/// A dead key waits for its letter only in the window and the layout it was pressed in.
+pub(crate) fn forget_dead_key() {
+    DEAD_KEY.with_borrow_mut(|state| state.waiting = 0);
+}
+
+impl DeadKeyState {
+    /// Whether `press` is a dead key, or the key that ends one: the layout gives exactly its text
+    /// after the dead key that waits. `translate` is given that dead key and answers with the text and
+    /// the dead key that waits afterwards.
+    fn takes(
+        &mut self,
+        key_up: bool,
+        press: Press,
+        translate: impl FnOnce(u32) -> Option<(String, u32)>,
+    ) -> bool {
+        if key_up {
+            return self.last.as_ref().is_some_and(|last| {
+                last.code == press.code && last.characters == press.characters
+            });
+        }
+        if self.last.as_ref() == Some(&press) {
+            return true;
+        }
+        if self.waiting == 0 && !press.characters.is_empty() {
+            return false;
+        }
+        let Some((text, waiting)) = translate(self.waiting) else {
+            return false;
+        };
+        if text != press.characters || (text.is_empty() && waiting == 0) {
+            return false;
+        }
+        self.waiting = waiting;
+        self.last = Some(press);
+        true
     }
-    if is_dead_key {
-        state.pending = true;
-        state.composed = None;
-    } else if state.composed != Some((timestamp, code)) {
-        state.composed = state.pending.then_some((timestamp, code));
-        state.pending = false;
-    }
-    DEAD_KEY.set(state);
-    state.pending || state.composed.is_some()
 }
 
 fn parse_pressed_key(native_event: &NSEvent) -> Keystroke {
@@ -666,40 +706,81 @@ fn key_char_layout_modifiers(shift: bool, alt: bool, caps_lock: bool) -> u32 {
 }
 
 fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
-    chars_for_key::<4>(code, modifiers)
+    with_current_layout(|layout| unsafe { chars_in_layout(layout, code, modifiers) })
+        .unwrap_or_default()
 }
 
-/// What the key types in the current layout, in at most `BUFFER_SIZE` UTF-16 units.
-fn chars_for_key<const BUFFER_SIZE: usize>(code: CGKeyCode, modifiers: u32) -> String {
+/// Hands over the key layout data of the current layout; `None` when it has none.
+fn with_current_layout<R>(read: impl FnOnce(*const u8) -> R) -> Option<R> {
     let keyboard = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
     if keyboard.is_null() {
-        return "".to_string();
+        return None;
     }
     let layout_data = unsafe {
         TISGetInputSourceProperty(keyboard, kTISPropertyUnicodeKeyLayoutData as *const c_void)
             as CFDataRef
     };
-    let chars = if layout_data.is_null() {
-        "".to_string()
-    } else {
-        unsafe { chars_in_layout::<BUFFER_SIZE>(CFDataGetBytePtr(layout_data), code, modifiers) }
-    };
+    let answer = (!layout_data.is_null()).then(|| read(unsafe { CFDataGetBytePtr(layout_data) }));
     unsafe {
         let _: () = msg_send![keyboard, release];
     }
-    chars
+    answer
+}
+
+/// What a key types after `dead_key` (0 for none), and the dead key that waits afterwards. `None` when
+/// the layout can't say.
+///
+/// # Safety
+/// As for [`chars_in_layout`].
+unsafe fn translate_key(
+    keyboard_layout: *const u8,
+    code: CGKeyCode,
+    modifiers: u32,
+    mut dead_key: u32,
+) -> Option<(String, u32)> {
+    let mut buffer = [0u16; LONGEST_KEY_TEXT];
+    let mut length = 0usize;
+    let status = unsafe {
+        UCKeyTranslate(
+            keyboard_layout as *const c_void,
+            code,
+            0, // kUCKeyActionDown
+            modifiers,
+            LMGetKbdType() as u32,
+            0, // dead keys are wanted
+            &mut dead_key,
+            LONGEST_KEY_TEXT,
+            &mut length,
+            buffer.as_mut_ptr(),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let text = String::from_utf16(buffer.get(..length)?).ok()?;
+    Some((text, dead_key))
+}
+
+/// What a key types by itself; a dead key gives its own accent.
+///
+/// # Safety
+/// As for [`chars_in_layout`].
+unsafe fn key_text(keyboard_layout: *const u8, code: CGKeyCode, modifiers: u32) -> Option<String> {
+    const SPACE: CGKeyCode = 49;
+    let (text, dead_key) = unsafe { translate_key(keyboard_layout, code, modifiers, 0) }?;
+    if dead_key == 0 {
+        return Some(text);
+    }
+    unsafe { translate_key(keyboard_layout, SPACE, modifiers, dead_key) }.map(|(text, _)| text)
 }
 
 /// # Safety
 /// `keyboard_layout` points to the Unicode key layout data of an input source that is still held.
-unsafe fn chars_in_layout<const BUFFER_SIZE: usize>(
-    keyboard_layout: *const u8,
-    code: CGKeyCode,
-    modifiers: u32,
-) -> String {
+unsafe fn chars_in_layout(keyboard_layout: *const u8, code: CGKeyCode, modifiers: u32) -> String {
     // Values from: https://github.com/phracker/MacOSX-SDKs/blob/master/MacOSX10.6.sdk/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/Headers/Events.h#L126
     // shifted >> 8 for UCKeyTranslate
     const CG_SPACE_KEY: u16 = 49;
+    const BUFFER_SIZE: usize = 4;
     // https://github.com/phracker/MacOSX-SDKs/blob/master/MacOSX10.6.sdk/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/Headers/UnicodeUtilities.h#L278
     #[allow(non_upper_case_globals)]
     const kUCKeyActionDown: u16 = 0;
@@ -902,27 +983,15 @@ mod tests {
 
     /// What a key press reports in this layout: nothing for a dead key.
     unsafe fn reported(layout: *const u8, code: CGKeyCode, modifiers: u32) -> String {
-        let mut dead_key_state = 0;
-        let mut buffer = [0u16; LONGEST_KEY_TEXT];
-        let mut length = 0usize;
-        unsafe {
-            UCKeyTranslate(
-                layout as *const c_void,
-                code,
-                0,
-                modifiers,
-                LMGetKbdType() as u32,
-                0,
-                &mut dead_key_state,
-                LONGEST_KEY_TEXT,
-                &mut length,
-                buffer.as_mut_ptr(),
-            );
-        }
-        if dead_key_state != 0 {
-            return String::new();
-        }
-        String::from_utf16(&buffer[..length]).unwrap()
+        unsafe { translate_key(layout, code, modifiers, 0) }
+            .unwrap()
+            .0
+    }
+
+    fn current_key_text(code: CGKeyCode, modifiers: u32) -> String {
+        with_current_layout(|layout| unsafe { key_text(layout, code, modifiers) })
+            .flatten()
+            .unwrap_or_default()
     }
 
     /// Hands over the layout data of an installed layout, which does not become the current one.
@@ -1024,11 +1093,9 @@ mod tests {
             for code in 0..=LAST_KEY {
                 for (shift, alt, caps_lock) in TYPING_MODIFIERS {
                     let shift_mod = if shift { SHIFT_MOD } else { NO_MOD };
-                    let characters = chars_for_key::<LONGEST_KEY_TEXT>(
-                        code,
-                        key_char_layout_modifiers(shift, alt, caps_lock),
-                    );
-                    let ignoring_modifiers = chars_for_key::<LONGEST_KEY_TEXT>(code, shift_mod);
+                    let characters =
+                        current_key_text(code, key_char_layout_modifiers(shift, alt, caps_lock));
+                    let ignoring_modifiers = current_key_text(code, shift_mod);
                     for chord in [
                         NSEventModifierFlags::empty(),
                         NSEventModifierFlags::Command,
@@ -1071,9 +1138,7 @@ mod tests {
     fn injected_text_is_no_key_of_the_us_and_vietnamese_layouts() {
         for id in ["com.apple.keylayout.US", "com.apple.keylayout.Vietnamese"] {
             with_layout(id, |layout| {
-                let typed = |code, modifiers| unsafe {
-                    chars_in_layout::<LONGEST_KEY_TEXT>(layout, code, modifiers)
-                };
+                let typed = |code, modifiers| unsafe { key_text(layout, code, modifiers) };
                 for code in 0..=LAST_KEY {
                     for (shift, alt, caps_lock) in TYPING_MODIFIERS {
                         let modifiers = key_char_layout_modifiers(shift, alt, caps_lock);
@@ -1091,40 +1156,130 @@ mod tests {
             });
         }
         // A layout that cannot be read tells nothing about one letter.
-        let unknown = |_, _| String::new();
+        let unknown = |_, _| None;
         assert!(!is_injected_text("\u{111}", KEY_A, NO_MOD, unknown, || {
             false
         }));
         assert!(is_injected_text("xin", KEY_A, NO_MOD, unknown, || false));
+        // One that can be read and gives this key, or its first key, nothing does tell.
+        let silent = |_, _| Some(String::new());
+        assert!(is_injected_text("\u{111}", KEY_A, NO_MOD, silent, || false));
+        // A key may type as much as macOS allows.
+        let long = "a".repeat(LONGEST_KEY_TEXT);
+        let types_it = |_, _| Some(long.clone());
+        assert!(!is_injected_text(&long, KEY_A, NO_MOD, types_it, || false));
+    }
+
+    /// Every key after every dead key of a layout is that key, whatever it reports, and text from
+    /// another app in between is not.
+    #[test]
+    fn injected_text_is_told_from_every_key_after_a_dead_key() {
+        for id in ["com.apple.keylayout.US", "com.apple.keylayout.Vietnamese"] {
+            with_layout(id, |layout| {
+                let all = || {
+                    (0..=LAST_KEY).flat_map(|code| {
+                        TYPING_MODIFIERS.map(|(shift, alt, caps_lock)| {
+                            (code, key_char_layout_modifiers(shift, alt, caps_lock))
+                        })
+                    })
+                };
+                let press = |timestamp, code, characters: &str| Press {
+                    timestamp,
+                    code,
+                    characters: characters.to_string(),
+                };
+                let mut dead_keys = 0;
+                for (dead, dead_modifiers) in all() {
+                    let (text, waiting) =
+                        unsafe { translate_key(layout, dead, dead_modifiers, 0) }.unwrap();
+                    if waiting == 0 {
+                        continue;
+                    }
+                    assert_eq!(text, "", "a dead key types nothing");
+                    dead_keys += 1;
+                    for (code, modifiers) in all() {
+                        let translate =
+                            |state| unsafe { translate_key(layout, code, modifiers, state) };
+                        let (text, _) = translate(waiting).unwrap();
+                        let mut state = DeadKeyState::default();
+                        assert!(state.takes(false, press(1.0, dead, ""), |state| unsafe {
+                            translate_key(layout, dead, dead_modifiers, state)
+                        }));
+                        for other in ["xin ch\u{e0}o", "\rhello", "\u{111}\u{111}"] {
+                            assert!(!state.takes(false, press(2.0, code, other), translate));
+                        }
+                        if text.is_empty() && translate(waiting).unwrap().1 == 0 {
+                            continue;
+                        }
+                        assert!(
+                            state.takes(false, press(3.0, code, &text), translate),
+                            "{id}: key {code:#x} with {modifiers} after {dead:#x}: {text:?}"
+                        );
+                    }
+                }
+                eprintln!("{id}: {dead_keys} dead keys");
+                assert!(dead_keys > 0 || id.ends_with("Vietnamese"));
+            });
+        }
     }
 
     #[test]
     fn injected_text_is_not_the_letter_after_a_dead_key() {
+        let translate = |code, modifiers, state| {
+            with_current_layout(|layout| unsafe { translate_key(layout, code, modifiers, state) })
+                .flatten()
+                .unwrap_or_default()
+        };
+        let (_, accent) = translate(KEY_E, OPTION_MOD, 0);
+        if accent == 0 {
+            eprintln!("skipped: Option+E is no dead key in the current layout");
+            return;
+        }
         let none = NSEventModifierFlags::empty();
+        let alt = NSEventModifierFlags::Option;
         let (down, up) = (NSEventType::KeyDown, NSEventType::KeyUp);
-        // "é" composes; "^q" is what two letters that do not compose report.
-        for (code, letter, composed) in [(KEY_E, "e", "\u{e9}"), (0x0c, "q", "^q")] {
-            let alt = NSEventModifierFlags::Option;
-            for event in [
-                key_event(down, alt, 1.0, KEY_E, "", "e"),
-                key_event(up, alt, 1.1, KEY_E, "", "e"),
-                key_event(down, none, 1.2, code, composed, letter),
-                // The same key press, handed over a second time.
-                key_event(down, none, 1.2, code, composed, letter),
-                key_event(up, none, 1.3, code, composed, letter),
-            ] {
+        // The one composes, the other does not: both letters are reported.
+        for (code, letter) in [(KEY_E, "e"), (0x0c, "q")] {
+            DEAD_KEY.set(DeadKeyState::default());
+            let (composed, _) = translate(code, NO_MOD, accent);
+            assert_ne!(composed, letter);
+            let same = |event: Retained<NSEvent>| {
                 assert_eq!(
                     parse_keystroke(&event),
                     parse_pressed_key(&event),
                     "{event:?}"
                 );
+            };
+            same(key_event(down, alt, 1.0, KEY_E, "", "e"));
+            // The same key press, handed over a second time.
+            same(key_event(down, alt, 1.0, KEY_E, "", "e"));
+            same(key_event(up, alt, 1.1, KEY_E, "", "e"));
+            // Another app sends text before the letter comes.
+            for text in ["xin ch\u{e0}o", "\rhello"] {
+                assert_eq!(sent(text, none), as_written(text), "{text:?}");
             }
+            if !input_method_is_chosen() {
+                assert_eq!(sent("\u{111}", none), as_written("\u{111}"));
+            }
+            same(key_event(down, none, 1.2, code, &composed, letter));
+            same(key_event(down, none, 1.2, code, &composed, letter));
+            same(key_event(up, none, 1.3, code, &composed, letter));
             if input_method_is_chosen() {
                 continue;
             }
             // The next one is another app's again.
             let next = key_event(down, none, 1.4, KEY_A, "\u{e1}", "\u{e1}");
             assert_eq!(parse_keystroke(&next), as_written("\u{e1}"));
+            // So is one after a dead key that was given up, by another key or another window.
+            let escape = || same(key_event(down, none, 2.1, 0x35, "\u{1b}", "\u{1b}"));
+            let ways: [&dyn Fn(); 2] = [&escape, &forget_dead_key];
+            for give_up in ways {
+                same(key_event(down, alt, 2.0, KEY_E, "", "e"));
+                give_up();
+                let next = key_event(down, none, 2.2, KEY_A, "\u{e1}", "\u{e1}");
+                assert_eq!(parse_keystroke(&next), as_written("\u{e1}"));
+                DEAD_KEY.set(DeadKeyState::default());
+            }
         }
     }
 }

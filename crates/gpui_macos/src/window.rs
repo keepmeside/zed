@@ -4060,6 +4060,7 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
         }
         return;
     }
+    crate::events::forget_dead_key();
 
     let executor = lock.foreground_executor.clone();
     drop(lock);
