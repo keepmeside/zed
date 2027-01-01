@@ -473,8 +473,8 @@ struct Press {
 struct DeadKeyState {
     /// What UCKeyTranslate keeps of the dead key that went down, 0 when none waits for its letter.
     waiting: u32,
-    /// The last key press that was a dead key or ended one.
-    last: Option<Press>,
+    /// For each key, its last press when that was a dead key or ended one: the release belongs to it.
+    presses: Vec<Press>,
 }
 
 thread_local! {
@@ -497,13 +497,15 @@ impl DeadKeyState {
         translate: impl FnOnce(u32) -> Option<(String, u32)>,
     ) -> bool {
         if key_up {
-            return self.last.as_ref().is_some_and(|last| {
-                last.code == press.code && last.characters == press.characters
+            return self.presses.iter().any(|pressed| {
+                pressed.code == press.code && pressed.characters == press.characters
             });
         }
-        if self.last.as_ref() == Some(&press) {
+        if self.presses.contains(&press) {
             return true;
         }
+        // The key goes down anew: the release that follows is this press's.
+        self.presses.retain(|pressed| pressed.code != press.code);
         if self.waiting == 0 && !press.characters.is_empty() {
             return false;
         }
@@ -514,7 +516,7 @@ impl DeadKeyState {
             return false;
         }
         self.waiting = waiting;
-        self.last = Some(press);
+        self.presses.push(press);
         true
     }
 }
@@ -1270,6 +1272,16 @@ mod tests {
             // The next one is another app's again.
             let next = key_event(down, none, 1.4, KEY_A, "\u{e1}", "\u{e1}");
             assert_eq!(parse_keystroke(&next), as_written("\u{e1}"));
+            // Another app's letter with the very key and text of the press that composed: its
+            // release goes with it, and the release of another key that is still held does not.
+            same(key_event(down, alt, 1.5, KEY_E, "", "e"));
+            same(key_event(down, none, 1.6, code, &composed, letter));
+            same(key_event(down, none, 1.65, 0x07, "x", "x"));
+            same(key_event(up, none, 1.7, code, &composed, letter));
+            for kind in [down, up] {
+                let next = key_event(kind, none, 1.8, code, &composed, &composed);
+                assert_eq!(parse_keystroke(&next), as_written(&composed), "{kind:?}");
+            }
             // So is one after a dead key that was given up, by another key or another window.
             let escape = || same(key_event(down, none, 2.1, 0x35, "\u{1b}", "\u{1b}"));
             let ways: [&dyn Fn(); 2] = [&escape, &forget_dead_key];
