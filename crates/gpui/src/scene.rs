@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Pixels,
-    Point, Radians, ScaledPixels, Size, TimedTransformation, bounds_tree::BoundsTree, point,
+    Point, Radians, ScaledPixels, Size, TimedTransformation, bounds_tree::BoundsTree,
+    fast::text_sweep::TextSweep, point,
 };
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
@@ -105,9 +106,7 @@ impl Scene {
         animation.base_color = sprite.color;
         // Sprites that are never advanced, such as those inside a shader
         // effect, stay as they are painted here: at the starting alpha.
-        sprite.color = sprite
-            .color
-            .opacity(animation.transformation.from.alpha_factor());
+        sprite.color = animation.starting_color();
         self.insert_painted_sprite(sprite, animation);
     }
 
@@ -133,12 +132,7 @@ impl Scene {
             .iter()
             // A sprite inside a shader effect is drawn as it was painted.
             .filter(|animation| animation.sprite_index != usize::MAX)
-            .map(|animation| {
-                animation
-                    .transformation
-                    .min_frame_interval()
-                    .unwrap_or_default()
-            })
+            .map(|animation| animation.min_frame_interval().unwrap_or_default())
             .chain(
                 self.layers
                     .frames
@@ -155,9 +149,7 @@ impl Scene {
             let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
                 continue;
             };
-            let pose = animation.transformation.at(elapsed);
-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
-            sprite.color = animation.base_color.opacity(pose.alpha_factor());
+            animation.apply(sprite, elapsed);
         }
         for frame in &mut self.layers.frames {
             if let Some(group) = frame.rounded_group_mut() {
@@ -1040,29 +1032,90 @@ impl Default for SpriteAnimationId {
     }
 }
 
-/// A [`TimedTransformation`] the window applies to a sprite right before
-/// every present, so the scene can be presented again without being redrawn.
+/// What the window does to a sprite right before every present, so the scene
+/// can be presented again without being redrawn.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct SpriteAnimation {
-    transformation: TimedTransformation,
-    center: Point<Pixels>,
-    scale_factor: f32,
+    motion: SpriteMotion,
     base_color: Hsla,
     sprite_index: usize,
 }
 
+#[derive(Copy, Clone, Debug)]
+enum SpriteMotion {
+    Transformation {
+        transformation: TimedTransformation,
+        center: Point<Pixels>,
+        scale_factor: f32,
+    },
+    Light {
+        sweep: TextSweep,
+        x: Pixels,
+        opacity: f32,
+    },
+}
+
 impl SpriteAnimation {
+    fn with_motion(motion: SpriteMotion) -> Self {
+        Self {
+            motion,
+            base_color: Hsla::default(),
+            sprite_index: usize::MAX,
+        }
+    }
+
     pub(crate) fn new(
         transformation: TimedTransformation,
         center: Point<Pixels>,
         scale_factor: f32,
     ) -> Self {
-        Self {
+        Self::with_motion(SpriteMotion::Transformation {
             transformation,
             center,
             scale_factor,
-            base_color: Hsla::default(),
-            sprite_index: usize::MAX,
+        })
+    }
+
+    /// The light of `sweep` on a glyph that starts at `x`, in an element as
+    /// faded as `opacity`.
+    pub(crate) fn light(sweep: TextSweep, x: Pixels, opacity: f32) -> Self {
+        Self::with_motion(SpriteMotion::Light { sweep, x, opacity })
+    }
+
+    fn min_frame_interval(&self) -> Option<Duration> {
+        match &self.motion {
+            SpriteMotion::Transformation { transformation, .. } => {
+                transformation.min_frame_interval()
+            }
+            SpriteMotion::Light { sweep, .. } => Some(sweep.min_frame_interval),
+        }
+    }
+
+    /// The color the sprite is painted with, which stays when it is never
+    /// advanced.
+    fn starting_color(&self) -> Hsla {
+        match &self.motion {
+            SpriteMotion::Transformation { transformation, .. } => {
+                self.base_color.opacity(transformation.from.alpha_factor())
+            }
+            SpriteMotion::Light { .. } => self.base_color,
+        }
+    }
+
+    fn apply(&self, sprite: &mut MonochromeSprite, elapsed: Duration) {
+        match &self.motion {
+            SpriteMotion::Transformation {
+                transformation,
+                center,
+                scale_factor,
+            } => {
+                let pose = transformation.at(elapsed);
+                sprite.transformation = pose.into_matrix(*center, *scale_factor);
+                sprite.color = self.base_color.opacity(pose.alpha_factor());
+            }
+            SpriteMotion::Light { sweep, x, opacity } => {
+                sprite.color = sweep.color_at(*x, self.base_color, *opacity, elapsed);
+            }
         }
     }
 }

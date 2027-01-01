@@ -139,6 +139,7 @@ pub use fast::layers::scene::{
 pub use fast::retained::set_default_view_retention;
 #[cfg(any(test, feature = "test-support"))]
 pub use fast::stats::LayoutStats;
+pub use fast::text_sweep::TextSweep;
 pub use geometry::*;
 pub use gestures::*;
 pub use global::*;

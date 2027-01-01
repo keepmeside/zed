@@ -143,7 +143,8 @@ impl Window {
         color: Hsla,
     ) -> GlyphRunRendering {
         GlyphRunRendering {
-            subpixel_rendering: self.should_use_subpixel_rendering(font_id, font_size),
+            subpixel_rendering: self.fast_text_sweep.is_none()
+                && self.should_use_subpixel_rendering(font_id, font_size),
             dilation: self.text_system().glyph_dilation_for_color(color),
         }
     }
@@ -234,7 +235,7 @@ impl Window {
                     transformation: TransformationMatrix::unit(),
                 });
             } else {
-                self.next_frame.scene.insert_primitive(MonochromeSprite {
+                let sprite = MonochromeSprite {
                     order: 0,
                     animation: crate::SpriteAnimationId::NONE,
                     bounds,
@@ -242,7 +243,8 @@ impl Window {
                     color: color.opacity(element_opacity),
                     tile,
                     transformation: TransformationMatrix::unit(),
-                });
+                };
+                self.insert_glyph_sprite(sprite, origin.x);
             }
         }
         Ok(())

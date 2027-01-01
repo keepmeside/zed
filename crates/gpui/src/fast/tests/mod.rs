@@ -24,4 +24,5 @@ mod splice_late_layout;
 mod support;
 mod text;
 mod text_shaping;
+mod text_sweep;
 mod wheel_notifies;
