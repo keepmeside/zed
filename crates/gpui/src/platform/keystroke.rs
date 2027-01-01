@@ -80,6 +80,17 @@ impl Keystroke {
     /// This method assumes that `self` was typed and `target' is in the keymap, and checks
     /// both possibilities for self against the target.
     pub fn should_match(&self, target: &KeybindingKeystroke) -> bool {
+        // Text another app typed has no key. Words such as "enter" or "up" are names of keys and
+        // must not press them.
+        if self.key.is_empty()
+            && self
+                .key_char
+                .as_ref()
+                .is_some_and(|text| text.chars().nth(1).is_some())
+        {
+            return false;
+        }
+
         #[cfg(not(target_os = "windows"))]
         if let Some(key_char) = self
             .key_char
@@ -810,4 +821,30 @@ fn unparse(modifiers: &Modifiers, key: &str, os: OperatingSystem) -> String {
     }
     result.push_str(&key);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injected_text_presses_no_key_it_names() {
+        let typed = |text: &str| Keystroke {
+            key_char: Some(text.to_string()),
+            ..Default::default()
+        };
+        for name in ["enter", "up", "space", "backspace", "escape"] {
+            let binding = KeybindingKeystroke::from_keystroke(Keystroke {
+                key: name.to_string(),
+                ..Default::default()
+            });
+            assert!(!typed(name).should_match(&binding), "{name}");
+        }
+        // One letter still reaches a binding behind Option or an input method.
+        let quote = KeybindingKeystroke::from_keystroke(Keystroke {
+            key: "\"".to_string(),
+            ..Default::default()
+        });
+        assert!(typed("\"").should_match(&quote));
+    }
 }

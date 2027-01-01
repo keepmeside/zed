@@ -3176,7 +3176,7 @@ extern "C" fn handle_key_up(this: &AnyObject, _: Sel, native_event: *mut AnyObje
 ///    that map keys directly without composition.
 /// 2. The source is not ASCII-capable, which excludes modes like Japanese Romaji that
 ///    produce ASCII characters and should allow multi-stroke keybindings like `jj`.
-unsafe fn is_ime_input_source_active() -> bool {
+pub(crate) unsafe fn is_ime_input_source_active() -> bool {
     unsafe {
         let source = TISCopyCurrentKeyboardInputSource();
         if source.is_null() {
