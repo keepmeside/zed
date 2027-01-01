@@ -743,6 +743,8 @@ unsafe fn chars_in_layout<const BUFFER_SIZE: usize>(
 }
 
 #[cfg(test)]
+// Run with `-- --test-threads=1`: macOS ends a program that asks for the keyboard layout outside its
+// main thread.
 mod tests {
     use super::*;
     use crate::kTISPropertyInputSourceID;
